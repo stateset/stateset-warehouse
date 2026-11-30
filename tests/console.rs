@@ -240,6 +240,10 @@ fn visual_bin_pages_include_empty_bins_without_claiming_capacity() {
         code: "ZZ-EMPTY".into(),
         zone: "Z".into(),
         kind: "storage".into(),
+        pick_sequence: None,
+        max_weight_grams: None,
+        max_volume_cm3: None,
+        inactive: false,
     });
     let page = console::project(&state, true, "t", &Assets::empty(), &Page::default())
         .expect("valid isolated console fixture");

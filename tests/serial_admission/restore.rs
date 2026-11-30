@@ -80,6 +80,10 @@ async fn table_contents(pool: &sqlx::PgPool) -> Value {
             "wms_work_tasks",
             "wms_work_executions",
             "wms_work_task_events",
+            "wms_work_batches",
+            "wms_wave_tasks",
+            "wms_count_observations",
+            "wms_return_dispositions",
         ]
         .contains(&name.as_str())
         {
@@ -237,7 +241,7 @@ async fn populated_21_upgrade_to_current_preserves_every_data_table_and_original
         .fetch_one(&f.store.pool)
         .await
         .expect("upgraded ledger count");
-    assert_eq!(count, 40);
+    assert_eq!(count, 42);
     f.proof().await;
     f.execute(
         json!({"type":"move_stock","sku":"SERIAL","lot":"LOT","from":"A","to":"B","quantity":1}),

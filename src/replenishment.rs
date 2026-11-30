@@ -4,6 +4,7 @@ use crate::{
     api::App,
     concurrency,
     domain::{self, Command, State, Stock},
+    master_data::{self, Capacity},
     store::{Error, Identity},
 };
 use axum::{
@@ -12,7 +13,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -29,16 +30,10 @@ pub struct PlanRequest {
     pub rules: Vec<Rule>,
 }
 
-pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
-    state.validate()?;
+pub fn validate_rules(state: &State, rules: &[Rule]) -> domain::Result<BTreeSet<String>> {
     if rules.is_empty() || rules.len() > 100 {
         return Err("Supply 1–100 replenishment rules".into());
     }
-    let at = chrono::Utc::now();
-    let usable = |stock: &Stock| {
-        crate::lot_control::availability_at(state, &stock.sku, &stock.lot, at)
-            == crate::lot_control::Availability::Available
-    };
     let mut identities = BTreeSet::new();
     // Never drain another configured pick face, even for a different rule.
     let mut faces = BTreeSet::new();
@@ -47,13 +42,15 @@ pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
             || !state
                 .locations
                 .iter()
-                .any(|l| l.code == rule.destination && l.kind == "storage")
+                .any(|l| l.code == rule.destination && l.kind == "storage" && !l.inactive)
             || rule.minimum < 1
             || rule.target < rule.minimum
             || rule.target > 1_000_000
             || rule.source_zone.as_ref().is_some_and(|z| {
-                z.is_empty()
+                z.trim().is_empty()
+                    || z.trim() != z
                     || z.len() > 240
+                    || z.chars().any(char::is_control)
                     || !state
                         .locations
                         .iter()
@@ -63,8 +60,35 @@ pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
         {
             return Err("Rules require an existing SKU/storage bin, a unique SKU/bin and 1 ≤ minimum ≤ target ≤ 1,000,000".into());
         }
-        faces.insert(rule.destination.as_str());
+        faces.insert(rule.destination.clone());
     }
+    Ok(faces)
+}
+
+pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
+    plan_with_options(
+        state,
+        rules,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        chrono::Utc::now(),
+    )
+}
+
+pub fn plan_with_options(
+    state: &State,
+    rules: &[Rule],
+    capacity: &BTreeMap<String, Capacity>,
+    extra_faces: &BTreeSet<String>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> domain::Result<Value> {
+    state.validate()?;
+    let mut faces = validate_rules(state, rules)?;
+    faces.extend(extra_faces.iter().cloned());
+    let usable = |stock: &Stock| {
+        crate::lot_control::availability_at(state, &stock.sku, &stock.lot, at)
+            == crate::lot_control::Availability::Available
+    };
     let mut ordered: Vec<_> = rules.iter().collect();
     ordered.sort_by_key(|r| (&r.sku, &r.destination));
     let mut virtual_stock = state.stocks.clone();
@@ -88,7 +112,7 @@ pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
                 s.sku == rule.sku
                     && usable(s)
                     && s.on_hand > s.reserved
-                    && !faces.contains(s.location.as_str())
+                    && !faces.contains(&s.location)
                     && state.locations.iter().any(|l| {
                         l.code == s.location
                             && l.kind == "storage"
@@ -104,15 +128,88 @@ pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
                 a.2.clone(),
             )
         });
+        let serial = state
+            .products
+            .iter()
+            .any(|p| p.sku == rule.sku && p.serial_controlled);
         for (index, from, lot) in sources {
+            let bin_limit = capacity.get(&rule.destination);
+            if let Some(limit) = bin_limit {
+                if let Some(max_skus) = limit.max_skus {
+                    let existing_skus: BTreeSet<&str> = virtual_stock
+                        .iter()
+                        .filter(|s| s.location == rule.destination && s.on_hand > 0)
+                        .map(|s| s.sku.as_str())
+                        .collect();
+                    if !existing_skus.contains(rule.sku.as_str())
+                        && existing_skus.len() as i64 >= max_skus
+                    {
+                        break;
+                    }
+                }
+            }
+            let mut bin_room = bin_limit.map_or(i64::MAX, |limit| {
+                let total_in_bin: i64 = virtual_stock
+                    .iter()
+                    .filter(|s| s.location == rule.destination)
+                    .map(|s| s.on_hand)
+                    .sum();
+                (limit.max_units - total_in_bin).max(0)
+            });
+            let dest_loc = state.locations.iter().find(|l| l.code == rule.destination);
+            let prod = state.products.iter().find(|p| p.sku == rule.sku);
+            let mut phys_limited = false;
+            if let (Some(max_w), Some(w)) = (
+                dest_loc.and_then(|l| l.max_weight_grams),
+                prod.and_then(|p| p.weight_grams),
+            ) {
+                if w > 0 {
+                    phys_limited = true;
+                    let used_w: i64 = virtual_stock
+                        .iter()
+                        .filter(|s| s.location == rule.destination && s.on_hand > 0)
+                        .filter_map(|s| {
+                            state
+                                .products
+                                .iter()
+                                .find(|p| p.sku == s.sku)
+                                .and_then(|p| p.weight_grams)
+                                .map(|g| g.saturating_mul(s.on_hand))
+                        })
+                        .fold(0i64, i64::saturating_add);
+                    bin_room = bin_room.min((max_w - used_w).max(0) / w);
+                }
+            }
+            if let (Some(max_v), Some(v)) = (
+                dest_loc.and_then(|l| l.max_volume_cm3),
+                prod.and_then(|p| p.unit_volume_cm3()),
+            ) {
+                if v > 0 {
+                    phys_limited = true;
+                    let used_v: i64 = virtual_stock
+                        .iter()
+                        .filter(|s| s.location == rule.destination && s.on_hand > 0)
+                        .filter_map(|s| {
+                            state
+                                .products
+                                .iter()
+                                .find(|p| p.sku == s.sku)
+                                .and_then(|p| p.unit_volume_cm3())
+                                .map(|cm3| cm3.saturating_mul(s.on_hand))
+                        })
+                        .fold(0i64, i64::saturating_add);
+                    bin_room = bin_room.min((max_v - used_v).max(0) / v);
+                }
+            }
             let destination = virtual_stock
                 .iter()
                 .position(|s| s.sku == rule.sku && s.lot == lot && s.location == rule.destination);
-            let capacity = 1_000_000_000 - destination.map_or(0, |i| virtual_stock[i].on_hand);
+            let bucket_room = 1_000_000_000 - destination.map_or(0, |i| virtual_stock[i].on_hand);
             let source = &virtual_stock[index];
             let quantity = remaining
                 .min(source.on_hand - source.reserved)
-                .min(capacity);
+                .min(bucket_room)
+                .min(bin_room);
             if quantity == 0 {
                 continue;
             }
@@ -136,7 +233,13 @@ pub fn plan(state: &State, rules: &[Rule]) -> domain::Result<Value> {
                 to: rule.destination.clone(),
                 quantity,
             };
-            tasks.push(json!({"command":command,"resource_versions":concurrency::reviewed_versions(state,&command)?,"quantity":quantity}));
+            tasks.push(json!({
+                "command": command,
+                "resource_versions": concurrency::reviewed_versions(state, &command)?,
+                "quantity": quantity,
+                "capacity_limited": bin_limit.is_some() || phys_limited,
+                "serial_labels_required": serial,
+            }));
             if tasks.len() > 500 {
                 return Err("Plan exceeds 500 movements; narrow the selected rules".into());
             }
@@ -174,8 +277,21 @@ pub async fn endpoint(
             "Warehouse inventory requires reconciliation; replenishment held",
         )
     })?;
+    let capacity =
+        master_data::load_capacity(&app.store.pool, &identity.tenant, &warehouse).await?;
+    let saved_faces: BTreeSet<String> = saved_rules(&app, &identity.tenant, &warehouse)
+        .await?
+        .into_iter()
+        .map(|r| r.destination)
+        .collect();
+    let at: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(&app.store.pool)
+        .await?;
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
+        .ok_or_else(|| Error::new(503, "Database clock is out of range"))?;
     Ok(Json(
-        plan(&state, &input.rules).map_err(|e| Error::new(422, e))?,
+        plan_with_options(&state, &input.rules, &capacity, &saved_faces, at)
+            .map_err(|e| Error::new(422, e))?,
     ))
 }
 
@@ -236,8 +352,14 @@ pub async fn replace_rules(
         ));
     }
     let state = app.store.state(&identity.tenant, &warehouse).await?;
+    state.validate().map_err(|_| {
+        Error::new(
+            503,
+            "Warehouse inventory requires reconciliation; replenishment rule changes held",
+        )
+    })?;
     if !input.rules.is_empty() {
-        plan(&state, &input.rules).map_err(|e| Error::new(422, e))?;
+        validate_rules(&state, &input.rules).map_err(|e| Error::new(422, e))?;
     }
     save_rules(
         &app.store.pool,
@@ -278,7 +400,15 @@ pub async fn due(
             "version":state.version,"generated_at":domain::now(),"rules":0,"tasks":[],"shortages":[]}),
         ));
     }
-    let mut result = plan(&state, &rules).map_err(|e| Error::new(422, e))?;
+    let capacity =
+        master_data::load_capacity(&app.store.pool, &identity.tenant, &warehouse).await?;
+    let at: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(&app.store.pool)
+        .await?;
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
+        .ok_or_else(|| Error::new(503, "Database clock is out of range"))?;
+    let mut result = plan_with_options(&state, &rules, &capacity, &BTreeSet::new(), at)
+        .map_err(|e| Error::new(422, e))?;
     result["rules"] = json!(rules.len());
     Ok(Json(result))
 }

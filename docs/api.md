@@ -15,7 +15,25 @@ The same authenticated service exposes a [native MCP endpoint](mcp.md) at `/mcp`
 | GET | `/ready` | 200 if a database query succeeds within two seconds, otherwise 503; public, no-store |
 | GET | `/v1/session` | Verified identity, explicit demo mode and configured receiver status |
 | GET | `/v1/operations/health?limit=50&after={warehouse_id}` | Consistent tenant-wide queue/native/exception summary and warehouse page; operator/admin |
-| GET | `/v1/operations/metrics` | Fixed-cardinality Prometheus snapshot; admin only, no query parameters |
+| GET | `/v1/operations/metrics` | Fixed-cardinality Prometheus snapshot; `admin` or `metrics` role, no query parameters |
+| GET | `/v1/operations/runtime` | Runtime DB pool utilization and HTTP request/timeout configuration telemetry; `admin` or `metrics` role |
+| GET | `/v1/warehouses/{id}/summary` | Lightweight facility KPI counts without loading full snapshots; read roles |
+| GET | `/v1/warehouses/{id}/stocks` | Cursor-paginated stock query (`sku`, `location`, `zone`, `nonzero_only=true`, `after`, `limit` 1–200); read roles |
+| GET | `/v1/warehouses/{id}/products` | Cursor-paginated product catalog query (`q`, `category`, `include_inactive=true`, `after`, `limit` 1–200); read roles |
+| GET | `/v1/warehouses/{id}/locations` | Cursor-paginated location directory (`zone`, `kind`, `include_inactive=true`, `after`, `limit` 1–200); read roles |
+| GET | `/v1/warehouses/{id}/orders` | Cursor-paginated order query (`status`, `priority`, `q`, `before`, `limit` 1–200); read roles |
+| GET | `/v1/warehouses/{id}/receipts` | Cursor-paginated receipt query (`status`, `q`, `before`, `limit` 1–200); read roles |
+| GET / POST | `/v1/warehouses/{id}/work-batches` | List / create persisted floor wave batches (`putaway`, `batch_pick`, `replenishment`, `cycle_count`, `wave`) with `pack_station` and `priority`; read roles / operator+admin |
+| GET | `/v1/warehouses/{id}/wave-tasks` | List persisted wave tasks (`batch_id`, `kind`, `status`, `zone`, `assigned_to`, `limit` 1–200); read roles |
+| POST | `/v1/warehouses/{id}/wave-tasks/claim-next` | Atomically claim the next open or expired-lease wave task via `FOR UPDATE SKIP LOCKED`; operator/admin |
+| POST | `/v1/warehouses/{id}/wave-tasks/{task_id}/claim` | Claim or renew lease on a specific open/expired wave task; operator/admin |
+| POST | `/v1/warehouses/{id}/wave-tasks/{task_id}/release` | Release a claimed wave task back to `open`; assigned operator or admin |
+| POST | `/v1/warehouses/{id}/wave-tasks/{task_id}/complete` | Complete a wave task, optionally verifying a committed `request_id` in `wms_commands`; assigned operator or admin |
+| POST | `/v1/warehouses/{id}/wave-tasks/{task_id}/cancel` | Cancel an open/claimed wave task with a reason; operator/admin |
+| GET / POST | `/v1/warehouses/{id}/counts/observations` | List / submit blind physical count observations (`verified_match` on zero variance, `pending_approval` on variance with expected quantities hidden from operators); read roles / operator+admin |
+| POST | `/v1/warehouses/{id}/counts/observations/{obs_id}/approve` | Approve a pending count variance and execute canonical `count_stock` idempotently; admin only |
+| POST | `/v1/warehouses/{id}/counts/observations/{obs_id}/reject` | Reject a pending count variance with a reason; admin only |
+| GET / POST | `/v1/warehouses/{id}/receipts/{receipt_id}/dispositions` | List / record append-only return QC dispositions (`restock`, `quarantine`, `refurbish`, `scrap`) capped at received quantity; read roles / operator+admin |
 | GET | `/v1/lot-trace?sku={exact_sku}&lot={exact_lot}` | Tenant-wide exact-label trace with section pagination and version-fenced source review; read roles |
 | GET | `/v1/serials?sku={exact_sku}` | Bounded current literal custody; global SKU review and selected source flags |
 | GET | `/v1/serial-history?sku={exact_sku}&serial={literal}` | Original per-unit before/after lineage; global review |

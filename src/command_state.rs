@@ -15,6 +15,7 @@ pub(crate) async fn load(
     tenant: &str,
     warehouse: &str,
     command: &Command,
+    package_order: Option<&str>,
 ) -> Result<Option<State>> {
     let mut skus = BTreeSet::new();
     let mut locations = BTreeSet::from(["STAGE-01".to_string()]);
@@ -37,14 +38,45 @@ pub(crate) async fn load(
             locations.insert(location.clone());
             (None, Some(receipt_id.as_str()))
         }
+        Command::CancelReceipt { receipt_id, .. } => (None, Some(receipt_id.as_str())),
         Command::Allocate { order_id }
+        | Command::AllocateAvailable { order_id }
+        | Command::ReleaseUnpicked { order_id, .. }
+        | Command::CancelRemainder { order_id, .. }
         | Command::Pack { order_id }
+        | Command::PackShipment { order_id, .. }
         | Command::Ship { order_id, .. }
         | Command::CancelOrder { order_id, .. }
         | Command::ResetAllocation { order_id, .. }
         | Command::Pick { order_id, .. }
         | Command::Unpick { order_id, .. } => (Some(order_id.as_str()), None),
-        _ => return Ok(None),
+        Command::UnpackShipment { .. } | Command::HandoffShipment { .. } => {
+            let Some(oid) = package_order else {
+                return Ok(None);
+            };
+            (Some(oid), None)
+        }
+        Command::CreateWarehouse { .. }
+        | Command::UpdateWarehouse { .. }
+        | Command::CreateProduct { .. }
+        | Command::UpdateProduct { .. }
+        | Command::CreateLocation { .. }
+        | Command::UpdateLocation { .. }
+        | Command::CreateReceipt { .. }
+        | Command::CreateReturn { .. }
+        | Command::CreateOrder { .. }
+        | Command::SetProductExpiryPolicy { .. }
+        | Command::RecordLotExpiry { .. }
+        | Command::CorrectLotExpiry { .. }
+        | Command::QuarantineLot { .. }
+        | Command::ReleaseLotHold { .. }
+        | Command::SetUnitPack { .. }
+        | Command::DispatchTransfer { .. }
+        | Command::ReceiveTransfer { .. }
+        | Command::RecordTransferLoss { .. }
+        | Command::ReverseTransferLoss { .. }
+        | Command::ReportException { .. }
+        | Command::ResolveException { .. } => return Ok(None),
     };
     let head = sqlx::query(
         "SELECT metadata,version FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2",
@@ -314,7 +346,7 @@ mod tests {
         let mut tx = store.pool.begin().await.expect("transaction");
         sqlx::query("SELECT version FROM wms_warehouses WHERE tenant=$1 AND warehouse_id='wh-main' FOR UPDATE")
             .bind(&identity.tenant).fetch_one(&mut *tx).await.expect("writer lock");
-        let snapshot = load(&mut tx, &identity.tenant, "wh-main", &command)
+        let snapshot = load(&mut tx, &identity.tenant, "wh-main", &command, None)
             .await
             .expect("snapshot")
             .expect("selective");

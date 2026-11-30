@@ -1,5 +1,14 @@
 import { Empty, Section } from "./WarehouseUi";
-import { CycleCountPanel, LabelPrintPanel } from "./PlanningPanels";
+import {
+  CycleCountPanel,
+  LabelPrintPanel,
+  ProductGtinsPanel,
+} from "./PlanningPanels";
+import {
+  CountReviewsPanel,
+  ProductEditorPanel,
+  WorkQueuePanel,
+} from "./WorkQueuePanel";
 import { availability, availabilityLabel } from "./lotAvailability";
 import { fmt } from "./format";
 import type { Product, Session, Stock, WarehouseState } from "./types";
@@ -21,6 +30,7 @@ export default function InventoryTab({
   lowStock,
   matches,
   moveStock,
+  onRefresh,
   clearSearch,
   request,
   s,
@@ -36,6 +46,7 @@ export default function InventoryTab({
   lowStock: Product[];
   matches: (...values: (string | undefined | null)[]) => boolean;
   moveStock: (stock?: Stock) => void;
+  onRefresh?: () => Promise<unknown>;
   clearSearch: () => void;
   request: RequestJson;
   s: WarehouseState;
@@ -180,6 +191,17 @@ export default function InventoryTab({
         </div>
         <div className="inventory-tools">
           {canWork && (
+            <WorkQueuePanel
+              key={`work-queue-${s.warehouse.id}`}
+              state={s}
+              actor={session.identity.actor}
+              admin={admin}
+              disabled={disabled}
+              request={request}
+              onSubmit={submit}
+            />
+          )}
+          {canWork && (
             <ReplenishmentPanel
               key={s.warehouse.id}
               state={s}
@@ -193,14 +215,40 @@ export default function InventoryTab({
             <CycleCountPanel
               key={`counts-${s.warehouse.id}`}
               state={s}
+              admin={admin}
               disabled={disabled}
               request={request}
+              onSubmit={submit}
+            />
+          )}
+          {canWork && (
+            <CountReviewsPanel
+              key={`count-reviews-${s.warehouse.id}`}
+              state={s}
+              admin={admin}
+              disabled={disabled}
+              request={request}
+              onRefresh={onRefresh}
+            />
+          )}
+          {admin && (
+            <ProductEditorPanel
+              key={`product-editor-${s.warehouse.id}`}
+              state={s}
+              disabled={disabled}
               onSubmit={submit}
             />
           )}
           <LabelPrintPanel
             key={`labels-${s.warehouse.id}`}
             state={s}
+            request={request}
+          />
+          <ProductGtinsPanel
+            key={`gtins-${s.warehouse.id}`}
+            state={s}
+            admin={admin}
+            disabled={disabled}
             request={request}
           />
           <SerialTracePanel
@@ -245,11 +293,20 @@ export default function InventoryTab({
                   <Package size={21} />
                 </span>
                 <div>
-                  <strong>{p.name}</strong>
+                  <strong>
+                    {p.name}
+                    {p.inactive ? " (inactive)" : ""}
+                  </strong>
                   <small>
                     {p.sku} · {p.category}
                   </small>
-                  <small>Reorder below {p.reorder_point} each</small>
+                  <small>
+                    Reorder below {p.reorder_point} each
+                    {p.weight_grams ? ` · ${p.weight_grams}g` : ""}
+                    {p.min_shelf_life_days != null
+                      ? ` · min ${p.min_shelf_life_days}d shelf life`
+                      : ""}
+                  </small>
                 </div>
               </div>
             ))}

@@ -1,5 +1,6 @@
 import { Empty, Section, Status } from "./WarehouseUi";
 import { PutawayPanel } from "./PlanningPanels";
+import { ReturnQcPanel } from "./WorkQueuePanel";
 import { fmt, when } from "./format";
 import type { Modal, RequestJson, SubmitCommand, Totals } from "./uiTypes";
 import { ChevronRight } from "lucide-react";
@@ -160,6 +161,14 @@ export default function ReceivingTab({
           disabled={disabled}
           request={request}
           onSubmit={submit}
+        />
+      )}
+      {canWork && (
+        <ReturnQcPanel
+          key={`return-qc-${s.warehouse.id}`}
+          state={s}
+          disabled={disabled}
+          request={request}
         />
       )}
     </>

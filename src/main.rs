@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Demo API must bind to a loopback address".into());
     }
     let mcp_config = stateset_warehouse::mcp::Config::from_env()?;
+    let console_assets = stateset_warehouse::console::Assets::from_env_checked()?;
     let workos_config = stateset_warehouse::auth::WorkOsConfig::from_env()?;
     if demo && workos_config.is_some() {
         return Err("Demo mode cannot enable WorkOS".into());
@@ -42,19 +43,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )]
     } else {
-        let map: BTreeMap<String, Identity> = serde_json::from_str(
-            &std::env::var("WMS_API_KEYS_JSON")
+        let raw_keys = match (
+            std::env::var("WMS_API_KEYS_JSON")
                 .ok()
-                .filter(|raw| !raw.trim().is_empty())
-                .unwrap_or_else(|| "{}".into()),
-        )?;
+                .filter(|raw| !raw.trim().is_empty()),
+            std::env::var("WMS_API_KEYS_FILE")
+                .ok()
+                .filter(|raw| !raw.trim().is_empty()),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err("Set either WMS_API_KEYS_JSON or WMS_API_KEYS_FILE, not both".into());
+            }
+            (Some(json), None) => json,
+            (None, Some(path)) => std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read WMS_API_KEYS_FILE: {e}"))?,
+            (None, None) => "{}".into(),
+        };
+        let map: BTreeMap<String, Identity> = serde_json::from_str(&raw_keys)?;
         if (map.is_empty() && workos.is_none())
             || map.iter().any(|(k, i)| {
                 k.len() < 32
                     || i.actor.starts_with("workos:")
                     || i.tenant.trim().is_empty()
                     || i.actor.trim().is_empty()
-                    || !["viewer", "operator", "admin", "oms"].contains(&i.role.as_str())
+                    || !["viewer", "operator", "admin", "oms", "metrics"].contains(&i.role.as_str())
             })
         {
             return Err("Configure WorkOS or API keys of at least 32 characters with valid tenant/actor/role; workos: actors are reserved".into());
@@ -100,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("Receivers require HTTPS without URL credentials and a token of at least 16 characters".into());
                 }
+                stateset_warehouse::net_guard::validate_url_host(&url, false)?;
                 let tenant = std::env::var("WMS_WEBHOOK_TENANT")
                     .map_err(|_| "WMS_WEBHOOK_TENANT is required to scope event delivery")?;
                 if !tenants.contains(&tenant) {
@@ -152,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     axum::serve(
         listener,
-        api::router_with_auth_and_mcp(app, workos, mcp_config),
+        api::router_with_auth_mcp_and_console(app, workos, mcp_config, console_assets),
     )
     .with_graceful_shutdown(async move {
         #[cfg(unix)]
@@ -169,6 +182,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_tx.send(true);
     })
     .await?;
-    let _ = tokio::time::timeout(Duration::from_secs(15), worker).await;
+    match tokio::time::timeout(Duration::from_secs(15), worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "outbox worker exited abnormally during shutdown"),
+        Err(_) => tracing::warn!("outbox worker did not finish within 15s shutdown grace period"),
+    }
     Ok(())
 }

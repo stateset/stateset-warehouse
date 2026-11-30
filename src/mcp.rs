@@ -122,28 +122,9 @@ impl Rights {
             Self::Worker => matches!(role, "admin" | "operator"),
             Self::Admin => role == "admin",
             Self::Import => matches!(role, "admin" | "operator" | "oms"),
-            // Discovery hints only; the shared REST handlers enforce authorization.
-            Self::Command(name) => {
-                role == "admin"
-                    || role == "operator"
-                        && ![
-                            "set_product_expiry_policy",
-                            "set_unit_pack",
-                            "correct_lot_expiry",
-                            "release_lot_hold",
-                            "record_transfer_loss",
-                            "reverse_transfer_loss",
-                            "create_warehouse",
-                            "update_warehouse",
-                            "create_product",
-                            "create_location",
-                            "count_stock",
-                        ]
-                        .contains(&name.as_str())
-                    || role == "oms"
-                        && ["create_order", "cancel_order", "cancel_remainder"]
-                            .contains(&name.as_str())
-            }
+            // Discovery hints driven from the canonical domain RBAC table;
+            // the shared REST handlers still enforce exact authorization.
+            Self::Command(name) => crate::domain::Command::type_allowed(name, role),
         }
     }
 }
@@ -607,7 +588,7 @@ fn build_catalog() -> Vec<Definition> {
         ),
         definition(
             "wms_putaway_plan",
-            "Suggest storage bins for stock waiting in receiving: same lot, then same SKU, then empty bins. Reserves and moves nothing; each task is a reviewed move_stock command. No bin capacity model.",
+            "Suggest storage bins for stock waiting in receiving: same lot, then same SKU, then empty bins. Respects configured unit and distinct-SKU bin capacity limits and isolates unavailable lots. Reserves and moves nothing; each task is a reviewed move_stock command.",
             "POST",
             "/v1/warehouses/{warehouse_id}/putaway/plan",
             Rights::Worker,
@@ -661,6 +642,42 @@ fn build_catalog() -> Vec<Definition> {
             Rights::Any,
             &[],
             Some(schema::<crate::master_data::ScanRequest>()),
+            true,
+            false,
+            true,
+        ),
+        definition(
+            "wms_warehouse_summary",
+            "Read lightweight warehouse counts (products, bins, active stock, open orders, open receipts, open exceptions) without transferring a full snapshot.",
+            "GET",
+            "/v1/warehouses/{warehouse_id}/summary",
+            Rights::Any,
+            &[],
+            None,
+            true,
+            false,
+            true,
+        ),
+        definition(
+            "wms_wave_tasks",
+            "List persisted floor work tasks (putaway, batch pick, replenishment, cycle count, wave) with assignment and lease state.",
+            "GET",
+            "/v1/warehouses/{warehouse_id}/wave-tasks",
+            Rights::Any,
+            &[],
+            None,
+            true,
+            false,
+            true,
+        ),
+        definition(
+            "wms_count_observations",
+            "List submitted two-stage blind cycle count observations and pending supervisor variance approvals.",
+            "GET",
+            "/v1/warehouses/{warehouse_id}/counts/observations",
+            Rights::Any,
+            &[],
+            None,
             true,
             false,
             true,

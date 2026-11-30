@@ -105,15 +105,22 @@ fn validate_base(value: &str) -> Result<()> {
     {
         return Err("Remote native integrations require HTTPS".into());
     }
+    crate::net_guard::validate_url_host(&url, true)?;
     Ok(())
 }
 pub(crate) fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Native HTTP client unavailable".into())
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .connect_timeout(Duration::from_secs(3))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Native HTTP client unavailable".into())
+        })
+        .clone()
 }
 fn normalized_base(value: &str) -> Result<String> {
     validate_base(value)?;

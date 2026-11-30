@@ -79,6 +79,24 @@ async fn lock_warehouse(
     Ok(())
 }
 
+async fn require_warehouse(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    warehouse: &str,
+) -> Result<(), Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2)",
+    )
+    .bind(tenant)
+    .bind(warehouse)
+    .fetch_one(pool)
+    .await?;
+    if !exists {
+        return Err(Error::new(404, "Warehouse not found"));
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ GTINs
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -94,6 +112,7 @@ pub async fn product_gtins(
     Path((warehouse, sku)): Path<(String, String)>,
 ) -> Result<Json<Value>, Error> {
     reader(&identity)?;
+    require_warehouse(&app.store.pool, &identity.tenant, &warehouse).await?;
     let gtins: Vec<String> = sqlx::query_scalar(
         "SELECT gtin FROM wms_product_gtins WHERE tenant=$1 AND warehouse_id=$2 AND sku=$3 ORDER BY gtin",
     )
@@ -207,10 +226,15 @@ pub async fn parse_scan(
     Json(input): Json<ScanRequest>,
 ) -> Result<Json<Value>, Error> {
     reader(&identity)?;
+    require_warehouse(&app.store.pool, &identity.tenant, &warehouse).await?;
     let year = chrono::Datelike::year(&chrono::Utc::now());
     let parsed = gs1::parse(&input.data, year).map_err(|e| Error::new(422, e))?;
+    let gtin = parsed
+        .fields
+        .get("gtin")
+        .or_else(|| parsed.fields.get("content_gtin"));
     let product =
-        match parsed.fields.get("gtin") {
+        match gtin {
             Some(gtin) => sqlx::query_scalar::<_, String>(
                 "SELECT sku FROM wms_product_gtins WHERE tenant=$1 AND warehouse_id=$2 AND gtin=$3",
             )
@@ -226,6 +250,11 @@ pub async fn parse_scan(
         .iter()
         .find(|e| e.name == "expiry")
         .and_then(|e| e.date.clone());
+    let best_before_date = parsed
+        .elements
+        .iter()
+        .find(|e| e.name == "best_before")
+        .and_then(|e| e.date.clone());
     Ok(Json(json!({
         "warehouse_id": warehouse,
         "gs1": parsed,
@@ -233,6 +262,7 @@ pub async fn parse_scan(
         "lot": parsed.fields.get("lot"),
         "serial": parsed.fields.get("serial"),
         "expiry_date": expiry_date,
+        "best_before_date": best_before_date,
         "notes": [
             "sku is set only when the GTIN is reviewed for a product in this warehouse",
             "expiry_date is the label's calendar date; recording lot expiry needs an exact time with a UTC offset under your facility policy",
@@ -283,6 +313,7 @@ pub async fn capacities(
     Path(warehouse): Path<String>,
 ) -> Result<Json<Value>, Error> {
     reader(&identity)?;
+    require_warehouse(&app.store.pool, &identity.tenant, &warehouse).await?;
     let rows = load_capacity(&app.store.pool, &identity.tenant, &warehouse).await?;
     Ok(Json(
         json!({"warehouse_id":warehouse,"bins":rows.iter().map(|(code,c)| json!({

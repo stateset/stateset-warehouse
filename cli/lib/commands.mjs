@@ -36,7 +36,9 @@ const specs = [
   ['set_product_expiry_policy', 'Set product expiry policy', 'sku required! reason', null, 'admin'],
   ['set_unit_pack', 'Define a whole each pack', 'sku code label each_per_pack# enabled! reason', null, 'admin'],
   ['create_product', 'Create a product', 'sku name category reorder_point# serial_controlled!', null, 'admin'],
+  ['update_product', 'Update product master & dimensions', 'sku name category reorder_point# weight_grams#? length_mm#? width_mm#? height_mm#? min_shelf_life_days#? inactive!', null, 'admin'],
   ['create_location', 'Create a bin', 'code zone kind', null, 'admin'],
+  ['update_location', 'Update bin pick sequence & limits', 'code zone pick_sequence#? max_weight_grams#? max_volume_cm3#? inactive!', null, 'admin'],
   ['create_warehouse', 'Create a facility', 'code name city timezone', null, 'admin'],
   ['update_warehouse', 'Update facility details', 'code name city timezone', null, 'admin'],
   ['report_exception', 'Report an exception', 'order_id? category detail'],
@@ -58,18 +60,29 @@ function exactExpiry(value) {
 export async function formFields(spec, ask, notice = () => {}, identities = {}, { quantity, maximum } = {}) {
   const result = {};
   const sourceFields = new Set(['sku', 'lot', 'from', 'location', 'order_id', 'receipt_id', 'line_id', 'exception_id', 'transfer_id', 'hold_id', 'order_line_id', 'shipment_id']);
-  const names = spec.split(' ').map(field => field.replace(/[#!?]$/, ''));
+  const names = spec.split(' ').map(field => field.replace(/(?:#\?|[#!?])$/, ''));
   for (const [name, value] of Object.entries(identities)) {
     if (!sourceFields.has(name) || !names.includes(name) || typeof value !== 'string' || !value || value.trim() !== value || Buffer.byteLength(value) > 240 || /[\x00-\x1f\x7f-\x9f]/.test(value)) throw new Error('Selected work can carry only valid original reference fields');
   }
   for (const field of spec.split(' ')) {
-    const name = field.replace(/[#!?]$/, '');
+    const optionalInt = field.endsWith('#?');
+    const name = field.replace(/(?:#\?|[#!?])$/, '');
     if (Object.hasOwn(identities, name)) { result[name] = identities[name]; continue; }
     for (;;) {
       const choices = { priority: ['normal', 'high', 'urgent'], kind: ['storage', 'receiving'] }[name];
-      let value = await ask(`${name}${choices ? ` (${choices.join('/')})` : field.endsWith('?') ? ' (optional)' : field.endsWith('#') ? ' (whole each)' : field.endsWith('!') ? ' (yes/no)' : ''}: `);
+      let value = await ask(`${name}${choices ? ` (${choices.join('/')})` : optionalInt ? ' (optional integer)' : field.endsWith('?') ? ' (optional)' : field.endsWith('#') ? ' (whole each)' : field.endsWith('!') ? ' (yes/no)' : ''}: `);
       if (value === null) throw new Error('Input ended; no request sent');
-      if (field.endsWith('?') && value === '') { result[name] = null; break; }
+      if ((field.endsWith('?') || optionalInt) && value === '') { result[name] = null; break; }
+      if (optionalInt) {
+        const allowNeg = name === 'pick_sequence';
+        const allowZero = name === 'min_shelf_life_days' || allowNeg;
+        const parsed = Number(value);
+        const minVal = allowNeg ? -1_000_000 : allowZero ? 0 : 1;
+        if (!/^-?\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < minVal || parsed > 1_000_000_000) {
+          notice(`Enter a whole integer from ${minVal} to 1000000000, or leave blank.`); continue;
+        }
+        result[name] = parsed; break;
+      }
       if (field.endsWith('#')) {
         const minimum = ['counted', 'reorder_point'].includes(name) ? 0 : 1;
         if (quantity && ['quantity', 'counted'].includes(name)) {

@@ -73,8 +73,17 @@ pub fn reviewed_versions(
             keys.insert(key(&["receipt", receipt_id]));
             keys.insert(stock(&line.sku, &line.lot, location));
         }
+        Command::CancelReceipt { receipt_id, .. } => {
+            if !state.receipts.iter().any(|r| r.id == *receipt_id) {
+                return Err("Receipt not found".into());
+            }
+            keys.insert(key(&["receipt", receipt_id]));
+        }
         Command::Allocate { order_id }
+        | Command::AllocateAvailable { order_id }
+        | Command::ReleaseUnpicked { order_id, .. }
         | Command::Pack { order_id }
+        | Command::PackShipment { order_id, .. }
         | Command::Ship { order_id, .. }
         | Command::CancelOrder { order_id, .. }
         | Command::ResetAllocation { order_id, .. }
@@ -88,7 +97,10 @@ pub fn reviewed_versions(
             keys.insert(key(&["order", order_id]));
             if matches!(
                 command,
-                Command::Pick { .. } | Command::Pack { .. } | Command::Ship { .. }
+                Command::Pick { .. }
+                    | Command::Pack { .. }
+                    | Command::PackShipment { .. }
+                    | Command::Ship { .. }
             ) {
                 for a in &order.allocations {
                     let selected = match command {
@@ -98,6 +110,11 @@ pub fn reviewed_versions(
                             lot,
                             ..
                         } => a.line_id == *line_id && a.location == *location && a.lot == *lot,
+                        Command::PackShipment { lines, .. } => lines.iter().any(|line| {
+                            a.line_id == line.line_id
+                                && a.location == line.location
+                                && a.lot == line.lot
+                        }),
                         _ => true,
                     };
                     if selected {
@@ -107,13 +124,13 @@ pub fn reviewed_versions(
                 }
             }
             match command {
-                Command::Allocate { .. } => {
-                    // SKU-wide counters also fence newly created bin/lot buckets.
+                Command::Allocate { .. } | Command::AllocateAvailable { .. } => {
+                    // SKU-wide counters also fence newly created bin/lot buckets and lot control changes.
                     for line in &order.lines {
                         keys.insert(key(&["inventory", &line.sku]));
                     }
                 }
-                Command::Pack { .. } => {}
+                Command::Pack { .. } | Command::PackShipment { .. } => {}
                 Command::Pick {
                     line_id,
                     location,
@@ -134,6 +151,11 @@ pub fn reviewed_versions(
                     keys.insert(stock(&allocation.sku, lot, location));
                     keys.insert(stock(&allocation.sku, lot, "STAGE-01"));
                 }
+                Command::ReleaseUnpicked { .. } => {
+                    for a in &order.allocations {
+                        keys.insert(stock(&a.sku, &a.lot, &a.location));
+                    }
+                }
                 _ => {
                     for a in &order.allocations {
                         keys.insert(stock(&a.sku, &a.lot, &a.location));
@@ -142,7 +164,33 @@ pub fn reviewed_versions(
                 }
             }
         }
-        _ => return Ok(None),
+        // Warehouse-wide / cross-facility / catalog / policy commands keep the
+        // full warehouse-version fence intentionally. Exhaustive so new commands
+        // must explicitly choose their concurrency contract.
+        Command::CreateWarehouse { .. }
+        | Command::UpdateWarehouse { .. }
+        | Command::CreateProduct { .. }
+        | Command::UpdateProduct { .. }
+        | Command::CreateLocation { .. }
+        | Command::UpdateLocation { .. }
+        | Command::CreateReceipt { .. }
+        | Command::CreateReturn { .. }
+        | Command::CreateOrder { .. }
+        | Command::CancelRemainder { .. }
+        | Command::UnpackShipment { .. }
+        | Command::HandoffShipment { .. }
+        | Command::SetProductExpiryPolicy { .. }
+        | Command::RecordLotExpiry { .. }
+        | Command::CorrectLotExpiry { .. }
+        | Command::QuarantineLot { .. }
+        | Command::ReleaseLotHold { .. }
+        | Command::SetUnitPack { .. }
+        | Command::DispatchTransfer { .. }
+        | Command::ReceiveTransfer { .. }
+        | Command::RecordTransferLoss { .. }
+        | Command::ReverseTransferLoss { .. }
+        | Command::ReportException { .. }
+        | Command::ResolveException { .. } => return Ok(None),
     }
     // Metadata creation must also fence a previously rejected physical command.
     // In particular, a missing destination cannot become valid under an old scan.

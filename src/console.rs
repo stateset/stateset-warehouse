@@ -169,28 +169,28 @@ impl Assets {
             valid: true,
         }
     }
-    pub(crate) fn from_env() -> Self {
+    pub fn from_env_checked() -> Result<Self, String> {
         let Some(path) = std::env::var_os("WMS_CONSOLE_ASSETS_FILE") else {
-            return Self::empty();
+            return Ok(Self::empty());
         };
-        let loaded = (|| {
-            let path = FsPath::new(&path)
-                .canonicalize()
-                .map_err(|_| "Unavailable console assets")?;
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path)
-                .map_err(|_| "Unavailable console assets")?
-                .take(CONFIG_LIMIT + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "Unavailable console assets")?;
-            Self::parse(
-                &bytes,
-                path.parent()
-                    .ok_or("Missing asset directory")?
-                    .to_path_buf(),
-            )
-        })();
-        loaded.unwrap_or_else(|_: String| Self {
+        let path = FsPath::new(&path)
+            .canonicalize()
+            .map_err(|_| "WMS_CONSOLE_ASSETS_FILE could not be resolved".to_string())?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .map_err(|_| "WMS_CONSOLE_ASSETS_FILE could not be opened".to_string())?
+            .take(CONFIG_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "WMS_CONSOLE_ASSETS_FILE could not be read".to_string())?;
+        Self::parse(
+            &bytes,
+            path.parent()
+                .ok_or_else(|| "Missing console asset directory".to_string())?
+                .to_path_buf(),
+        )
+    }
+    pub(crate) fn from_env() -> Self {
+        Self::from_env_checked().unwrap_or_else(|_| Self {
             valid: false,
             ..Self::empty()
         })
@@ -216,7 +216,7 @@ impl Assets {
         tenant: &str,
         warehouse: &str,
         sku: &str,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<Option<(Vec<u8>, (u32, u32))>, Error> {
         let Some(file) = self
             .facility(tenant, warehouse)
             .and_then(|row| row.product_images.get(sku))
@@ -245,8 +245,8 @@ impl Assets {
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| Error::new(404, "Product image unavailable"))?;
-        png_dimensions(&bytes)?;
-        Ok(Some(bytes))
+        let dimensions = png_dimensions(&bytes)?;
+        Ok(Some((bytes, dimensions)))
     }
 }
 
@@ -540,13 +540,10 @@ async fn product(
         .find(|p| p.sku == sku)
         .ok_or_else(|| Error::new(404, "Product not found in this warehouse"))?;
     let (image, image_status) = match assets.image(&identity.tenant, &warehouse, &sku).await {
-        Ok(Some(bytes)) => {
-            let (width, height) = png_dimensions(&bytes)?;
-            (
-                json!({"sha256": format!("{:x}", Sha256::digest(&bytes)), "width": width, "height": height, "bytes": bytes.len()}),
-                "ready",
-            )
-        }
+        Ok(Some((bytes, (width, height)))) => (
+            json!({"sha256": format!("{:x}", Sha256::digest(&bytes)), "width": width, "height": height, "bytes": bytes.len()}),
+            "ready",
+        ),
         Ok(None) => (Value::Null, "not_configured"),
         Err(_) => {
             tracing::warn!("Configured console product image is unavailable; catalog evidence remains readable");
@@ -613,7 +610,7 @@ async fn image(
     if !state.products.iter().any(|p| p.sku == sku) {
         return Err(Error::new(404, "Product not found in this warehouse"));
     }
-    let bytes = assets
+    let (bytes, _) = assets
         .image(&identity.tenant, &warehouse, &sku)
         .await?
         .ok_or_else(|| Error::new(404, "Product image unavailable"))?;

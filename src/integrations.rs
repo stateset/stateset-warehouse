@@ -3,9 +3,28 @@ use crate::store::{Error, Result, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 const MAX_DELIVERY_ATTEMPTS: i64 = 8;
+
+fn delivery_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Failed to configure delivery client".to_string())
+        })
+        .as_ref()
+        .map_err(|msg| Error::new(503, msg.clone()))
+}
 
 #[derive(Clone, Default)]
 pub struct Connections(pub Arc<BTreeMap<(String, String), (String, String)>>);
@@ -104,28 +123,30 @@ impl Connections {
         sqlx::query("UPDATE wms_outbox SET status='delivering',attempts=attempts+1,lease_token=$1,lease_until=now()+interval '30 seconds' WHERE id=$2")
             .bind(&lease).bind(&oid).execute(&mut *tx).await?;
         tx.commit().await?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::new(503, "Failed to configure delivery client"))?;
-        let response = client
-            .post(url)
-            .bearer_auth(token)
-            .header("Idempotency-Key", &event)
-            .json(&payload)
-            .send()
-            .await;
+        let client = delivery_client()?;
+        let parsed_url = reqwest::Url::parse(url)
+            .map_err(|_| Error::new(503, "Configured receiver URL is invalid"))?;
+        let response = match crate::net_guard::check_resolved_target(&parsed_url, true).await {
+            Err(reason) => Err(reason),
+            Ok(()) => client
+                .post(url)
+                .bearer_auth(token)
+                .header("Idempotency-Key", &event)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|_| {
+                    "Delivery timed out or transport failed; receiver acceptance is uncertain"
+                        .to_string()
+                }),
+        };
         let (delivered, message) = match response {
             Ok(r) if r.status().is_success() => (true, String::new()),
             Ok(r) => (
                 false,
                 format!("Receiver returned HTTP {}", r.status().as_u16()),
             ),
-            Err(_) => (
-                false,
-                "Delivery timed out or transport failed; receiver acceptance is uncertain".into(),
-            ),
+            Err(msg) => (false, msg),
         };
         let status = if delivered {
             "delivered"

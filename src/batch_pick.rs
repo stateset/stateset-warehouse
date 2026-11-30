@@ -71,6 +71,17 @@ pub fn natural_key(code: &str) -> NaturalKey {
     parts
 }
 
+/// Walk-order key honoring explicit serpentine `pick_sequence` first, then natural bin code.
+pub fn walk_key(state: &State, code: &str) -> (i64, NaturalKey) {
+    let seq = state
+        .locations
+        .iter()
+        .find(|l| l.code == code)
+        .and_then(|l| l.pick_sequence)
+        .unwrap_or(i64::MAX);
+    (seq, natural_key(code))
+}
+
 /// Why an order in the request cannot be picked now.
 fn hold(state: &State, order: &Order) -> Option<&'static str> {
     if state
@@ -98,7 +109,25 @@ fn hold(state: &State, order: &Order) -> Option<&'static str> {
     None
 }
 
+fn availability_reason(availability: Availability) -> &'static str {
+    match availability {
+        Availability::Available => "available",
+        Availability::Quarantined => "quarantined",
+        Availability::Expired => "expired",
+        Availability::ExpiryMissing => "expiry_missing",
+        Availability::Invalid => "invalid",
+    }
+}
+
 pub fn plan(state: &State, request: &PlanRequest) -> domain::Result<Value> {
+    plan_at(state, request, chrono::Utc::now())
+}
+
+pub fn plan_at(
+    state: &State,
+    request: &PlanRequest,
+    at: chrono::DateTime<chrono::Utc>,
+) -> domain::Result<Value> {
     state.validate()?;
     if request.order_ids.len() > MAX_ORDERS {
         return Err(format!("Batch at most {MAX_ORDERS} orders"));
@@ -108,16 +137,35 @@ pub fn plan(state: &State, request: &PlanRequest) -> domain::Result<Value> {
         return Err(format!("max_orders must be 1–{MAX_ORDERS}"));
     }
     if let Some(zone) = &request.zone {
-        if !state.locations.iter().any(|l| l.zone == *zone) {
-            return Err(format!("No bins in zone {zone}"));
+        if !state
+            .locations
+            .iter()
+            .any(|l| l.kind == "storage" && l.zone == *zone)
+        {
+            return Err(format!("No storage bins in zone {zone}"));
         }
     }
+    let zone_of = |code: &str| {
+        state
+            .locations
+            .iter()
+            .find(|l| l.code == code)
+            .map(|l| l.zone.clone())
+            .unwrap_or_default()
+    };
     let mut held = vec![];
     let selected: Vec<&Order> = if request.order_ids.is_empty() {
         let mut candidates: Vec<&Order> = state
             .orders
             .iter()
-            .filter(|o| hold(state, o).is_none())
+            .filter(|o| {
+                hold(state, o).is_none()
+                    && request.zone.as_ref().is_none_or(|z| {
+                        o.allocations.iter().any(|a| {
+                            a.quantity - a.picked - a.released > 0 && zone_of(&a.location) == *z
+                        })
+                    })
+            })
             .collect();
         candidates.sort_by(|a, b| {
             (priority_rank(&a.priority), &a.created_at, &a.id).cmp(&(
@@ -146,27 +194,14 @@ pub fn plan(state: &State, request: &PlanRequest) -> domain::Result<Value> {
         }
         chosen
     };
-    let at = chrono::Utc::now();
-    let zone_of = |code: &str| {
-        state
-            .locations
-            .iter()
-            .find(|l| l.code == code)
-            .map(|l| l.zone.clone())
-            .unwrap_or_default()
-    };
-    // (zone, natural bin, sku, lot) -> picks at that stop.
-    type StopKey = (String, Vec<(u8, u64, String)>, String, String, String);
+    // (zone, pick_sequence + natural bin, bin code, sku, lot) -> picks at that stop.
+    type StopKey = (String, (i64, NaturalKey), String, String, String);
     let mut stops: BTreeMap<StopKey, Vec<Value>> = BTreeMap::new();
     let mut unavailable = vec![];
     let mut picks = 0;
     let mut totes = vec![];
-    for (index, order) in selected.iter().enumerate() {
-        let tote = index + 1;
-        totes.push(
-            json!({"tote":tote,"order_id":order.id,"reference":order.reference,
-            "priority":order.priority,"customer":order.customer}),
-        );
+    for order in selected {
+        let mut order_picks = vec![];
         for a in &order.allocations {
             let remaining = a.quantity - a.picked - a.released;
             if remaining <= 0 {
@@ -180,7 +215,7 @@ pub fn plan(state: &State, request: &PlanRequest) -> domain::Result<Value> {
             if availability != Availability::Available {
                 unavailable.push(json!({"order_id":order.id,"line_id":a.line_id,"sku":a.sku,
                     "lot":a.lot,"location":a.location,"quantity":remaining,
-                    "reason":format!("{availability:?}").to_lowercase()}));
+                    "reason":availability_reason(availability)}));
                 continue;
             }
             let command = Command::Pick {
@@ -190,23 +225,38 @@ pub fn plan(state: &State, request: &PlanRequest) -> domain::Result<Value> {
                 lot: a.lot.clone(),
                 quantity: remaining,
             };
-            stops
-                .entry((
+            let versions = concurrency::reviewed_versions(state, &command)?;
+            order_picks.push((
+                (
                     zone,
-                    natural_key(&a.location),
+                    walk_key(state, &a.location),
                     a.location.clone(),
                     a.sku.clone(),
                     a.lot.clone(),
-                ))
-                .or_default()
-                .push(json!({
-                    "tote": tote,
-                    "order_id": order.id,
-                    "line_id": a.line_id,
-                    "quantity": remaining,
-                    "command": command,
-                    "resource_versions": concurrency::reviewed_versions(state, &command)?,
-                }));
+                ),
+                a.line_id.clone(),
+                remaining,
+                command,
+                versions,
+            ));
+        }
+        if order_picks.is_empty() {
+            continue;
+        }
+        let tote = totes.len() + 1;
+        totes.push(
+            json!({"tote":tote,"order_id":order.id,"reference":order.reference,
+            "priority":order.priority,"customer":order.customer}),
+        );
+        for (key, line_id, remaining, command, versions) in order_picks {
+            stops.entry(key).or_default().push(json!({
+                "tote": tote,
+                "order_id": order.id,
+                "line_id": line_id,
+                "quantity": remaining,
+                "command": command,
+                "resource_versions": versions,
+            }));
             picks += 1;
             if picks > MAX_PICKS {
                 return Err(format!(
@@ -261,7 +311,14 @@ pub async fn endpoint(
             "Warehouse inventory requires reconciliation; batch picking held",
         )
     })?;
-    Ok(Json(plan(&state, &input).map_err(|e| Error::new(422, e))?))
+    let at: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(&app.store.pool)
+        .await?;
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
+        .ok_or_else(|| Error::new(503, "Database clock is out of range"))?;
+    Ok(Json(
+        plan_at(&state, &input, at).map_err(|e| Error::new(422, e))?,
+    ))
 }
 
 #[cfg(test)]

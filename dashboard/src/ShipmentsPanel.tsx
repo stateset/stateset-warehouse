@@ -88,7 +88,8 @@ export default function ShipmentsPanel({
     [error, setError] = useState("");
   const [reference, setReference] = useState(""),
     [quantities, setQuantities] = useState<Record<string, string>>({}),
-    [reason, setReason] = useState("");
+    [releaseReason, setReleaseReason] = useState(""),
+    [unpackReason, setUnpackReason] = useState("");
   const [unitInputs, setUnitInputs] = useState<
     Record<string, UnitInput | undefined>
   >({});
@@ -99,7 +100,11 @@ export default function ShipmentsPanel({
       action: "handoff" | "unpack";
     } | null>(null),
     [carrier, setCarrier] = useState(""),
-    [handoff, setHandoff] = useState("");
+    [handoff, setHandoff] = useState(""),
+    [handoffConfirmed, setHandoffConfirmed] = useState(false),
+    [activeLabels, setActiveLabels] = useState<
+      Record<string, { carrier: string; tracking_number: string } | null>
+    >({});
   const alive = useRef(true),
     sequence = useRef(0);
   const load = async (refreshPolicy = false) => {
@@ -633,8 +638,8 @@ export default function ShipmentsPanel({
                     <textarea
                       maxLength={240}
                       disabled={blocked}
-                      value={reason}
-                      onChange={(e) => setReason(e.target.value)}
+                      value={releaseReason}
+                      onChange={(e) => setReleaseReason(e.target.value)}
                     />
                   </label>
                   <button
@@ -642,7 +647,7 @@ export default function ShipmentsPanel({
                     className="btn"
                     disabled={
                       blocked ||
-                      !reason.trim() ||
+                      !releaseReason.trim() ||
                       !view.order.allocations.some(
                         (a) => a.quantity > a.picked + a.released,
                       )
@@ -651,7 +656,7 @@ export default function ShipmentsPanel({
                       void save({
                         type: "release_unpicked",
                         order_id: orderId,
-                        reason,
+                        reason: releaseReason,
                       })
                     }
                   >
@@ -691,6 +696,9 @@ export default function ShipmentsPanel({
                   open={!p.closure}
                   canWork={canWork}
                   request={request}
+                  onActiveLabel={(label) =>
+                    setActiveLabels((current) => ({ ...current, [p.id]: label }))
+                  }
                 />
               </div>
               {canWork && !p.closure && (
@@ -704,9 +712,11 @@ export default function ShipmentsPanel({
                       p.lines.some((l) => !eligible(l))
                     }
                     onClick={() => {
+                      const label = activeLabels[p.id];
                       setSelected({ id: p.id, action: "handoff" });
-                      setCarrier("");
-                      setHandoff("");
+                      setCarrier(label?.carrier ?? "");
+                      setHandoff(label?.tracking_number ?? "");
+                      setHandoffConfirmed(false);
                     }}
                   >
                     Hand off {p.reference}
@@ -717,7 +727,7 @@ export default function ShipmentsPanel({
                     disabled={blocked}
                     onClick={() => {
                       setSelected({ id: p.id, action: "unpack" });
-                      setReason("");
+                      setUnpackReason("");
                     }}
                   >
                     Unpack {p.reference}
@@ -728,6 +738,7 @@ export default function ShipmentsPanel({
           ))}
           {selected && (
             <form
+              key={`${selected.id}:${selected.action}`}
               className="workflow-form"
               onSubmit={(e) => {
                 e.preventDefault();
@@ -742,7 +753,7 @@ export default function ShipmentsPanel({
                     : {
                         type: "unpack_shipment",
                         shipment_id: selected.id,
-                        reason,
+                        reason: unpackReason,
                       },
                 );
               }}
@@ -770,7 +781,13 @@ export default function ShipmentsPanel({
                     />
                   </label>
                   <label className="workflow-wide workflow-checkbox">
-                    <input required type="checkbox" disabled={blocked} />{" "}
+                    <input
+                      required
+                      type="checkbox"
+                      disabled={blocked}
+                      checked={handoffConfirmed}
+                      onChange={(e) => setHandoffConfirmed(e.target.checked)}
+                    />{" "}
                     Carrier has physically received this exact package
                   </label>
                 </>
@@ -781,8 +798,8 @@ export default function ShipmentsPanel({
                     required
                     maxLength={240}
                     disabled={blocked}
-                    value={reason}
-                    onChange={(e) => setReason(e.target.value)}
+                    value={unpackReason}
+                    onChange={(e) => setUnpackReason(e.target.value)}
                   />
                 </label>
               )}

@@ -1,5 +1,23 @@
 # Changes
 
+## 0.7.0 — 2026-11-30
+
+- **Floor wave queues, two-stage blind cycle counts, return QC & active-only serial commits** (migrations 041–042):
+  - **Persisted multi-kind wave queues:** `wms_work_batches` and `wms_wave_tasks` (`/work-batches`, `/wave-tasks`, atomic `POST /wave-tasks/claim-next` via `FOR UPDATE SKIP LOCKED`) with `pack_station`, priority, expiring leases, release, cancel, and receipt-verified completion alongside existing owned putaway work (`/work`).
+  - **Two-stage blind cycle counting:** operators submit blind physical count observations (`POST /counts/observations`) without admin adjustment privileges; zero-variance counts auto-verify (`verified_match`), while variances queue for supervisor review (`pending_approval`, hiding expected stock from operators) and post canonical `count_stock` idempotently on admin approval.
+  - **Return QC dispositions:** append-only `restock`, `quarantine`, `refurbish`, and `scrap` dispositions on `/receipts/{id}/dispositions`, enforced by a PostgreSQL trigger capping total disposed units at `received`.
+  - **Active-only serial commit scaling:** routine floor commits validate active custody (`wms_serial_scope_active_valid_sku`) via `wms_serial_units_active_wh` plus per-unit place verification (`wms_serial_unit_place_valid`), avoiding rescans of historically shipped serials while preserving complete reconciliation proofs.
+- **Master data lifecycle, dimensions/weight, shelf life & serpentine pick sequence:**
+  - Admin-only `update_product` (`weight_grams`, `length_mm`, `width_mm`, `height_mm`, `min_shelf_life_days`, `inactive`) and `update_location` (`pick_sequence`, `max_weight_grams`, `max_volume_cm3`, `inactive`) with guards refusing deactivation when stock, open orders, or open receipts exist or on `STAGE-01`.
+  - FEFO allocation (`allocate`, `allocate_available`) filters lots below `min_shelf_life_days`; directed putaway and replenishment enforce `max_weight_grams` and `max_volume_cm3`; batch picking, putaway, and cycle counts follow serpentine `pick_sequence` before natural bin order.
+- **Scalability, security & operational hardening:**
+  - Cursor-paginated operational endpoints (`/stocks`, `/products`, `/locations`, `/orders`, `/receipts`), lightweight `/summary`, `?only_failures=true` reconciliation filtering, and operational indexes (`wms_lot_forward_guard` reallocation hardening, `wms_stock_nonzero`, `wms_serial_units_active_wh`, `wms_outbox_active_status`, `wms_events_count_stock`, `wms_movements_pick_velocity`).
+  - Dedicated least-privilege `metrics` role scoped strictly to `/v1/operations/metrics` and `/v1/operations/runtime`, `WMS_API_KEYS_FILE`, configurable `WMS_DB_MAX_CONNECTIONS` & `WMS_HTTP_TIMEOUT_SECS`, DNS-resolved SSRF network guard across outbound webhooks/native connectors/carrier URLs (`WMS_ALLOW_PRIVATE_NETWORK`), and bounded per-principal rate limiting (`WMS_RATE_LIMIT_RPS`).
+  - Expanded `resource_versions` fencing (`allocate_available`, `release_unpicked`, `pack_shipment`, `cancel_receipt`), unconditional selective command snapshots, non-blocking native/OMS lease claims, GS1 logistics AIs (`240`, `241`, `3100`–`3105`, `3200`–`3205`, `400`, `420`), and unified REST/MCP RBAC.
+- **Dashboard, TUI & MCP parity:** Dashboard panels for floor work waves, blind count observations & variance approvals, product & location master editors, product GTINs, bin capacity, return QC dispositions, external CSP-safe `/theme-init.js`, React `ErrorBoundary`, TUI menus 23–27 (GS1, ZPL, floor wave queue, blind count reviews, return QC) with `update_product`/`update_location` forms, and 5 new MCP tools (92 administrator tools total).
+
+**Upgrade:** migrations 041–042 harden lot re-allocation guards, add operational indexes, add wave queue / blind count / return QC tables, and optimize serial commit validation. Back up the database before upgrading. Older releases refuse the newer schema; downgrade by restoring the pre-upgrade backup.
+
 ## 0.6.0 — 2026-10-29
 
 - **Owned putaway work.** Receiving creates a task automatically. My work adds personal, available, team and closed queues; claim, pause, block with a reason, resume and release actions; and supervisor priority/cancellation controls. Existing receiving stock can be discovered without creating duplicate work.

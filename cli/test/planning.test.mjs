@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PLANS, planTasks, withCount, fetchPlan } from '../lib/planning.mjs';
+import { PLANS, planTasks, withCount, fetchPlan, parseGs1Scan, formatGs1Scan, requestZplLabels } from '../lib/planning.mjs';
 
 const move = { type: 'move_stock', sku: 'SKU-A', lot: 'L1', from: 'RECV-01', to: 'S-2', quantity: 5 };
 
 test('putaway and replenishment tasks keep the exact planned command', () => {
-  const tasks = planTasks('putaway', { warehouse_id: 'wh', version: 3, tasks: [{ command: move, reason: 'consolidate_same_lot' }] }, 'wh');
+  const tasks = planTasks('putaway', { warehouse_id: 'wh', version: 3, tasks: [{ command: move, reason: 'consolidate_same_lot', resource_versions: { 'stock:SKU-A:L1:RECV-01': 2 } }] }, 'wh');
   assert.equal(tasks.length, 1);
   assert.equal(tasks[0].command, move);
+  assert.deepEqual(tasks[0].resource_versions, { 'stock:SKU-A:L1:RECV-01': 2 });
   assert.match(tasks[0].label, /RECV-01 -> S-2 \| 5 each \| consolidate same lot/);
   assert.equal(tasks[0].needsCount, false);
 });
@@ -46,4 +47,38 @@ test('fetchPlan uses each plan route and surfaces server errors', async () => {
   await assert.rejects(fetchPlan(client, 'wh', 'replenishment'), /HTTP 503: held/);
   assert.deepEqual(calls.map(c => c[0]), ['POST', 'GET']);
   assert.equal(Object.keys(PLANS).length, 4);
+});
+
+test('GS1 parsing and ZPL label requests validate responses and format summaries', async () => {
+  const calls = [];
+  const client = {
+    warehousePath: (w, suffix) => `/v1/warehouses/${w}${suffix}`,
+    call: async (method, path, body) => {
+      calls.push([method, path, body]);
+      if (path.endsWith('/scans/parse')) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            sku: 'SKU-A',
+            gtin: '09506000134352',
+            lot: 'L1',
+            expiry_date: '2026-12-31',
+            elements: [{ ai: '01', name: 'gtin', value: '09506000134352' }],
+          },
+        };
+      }
+      return { ok: true, status: 200, data: { count: 1, zpl: '^XA^FDLOC^FS^XZ\n' } };
+    },
+  };
+  const parsed = await parseGs1Scan(client, 'wh', ']C1010950600013435210L1\x1d17261231');
+  const formatted = formatGs1Scan(parsed);
+  assert.match(formatted, /Mapped SKU: SKU-A/);
+  assert.match(formatted, /Expiry date: 2026-12-31/);
+  const zpl = await requestZplLabels(client, 'wh', [{ kind: 'location', code: 'A-1' }]);
+  assert.equal(zpl.count, 1);
+  assert.match(zpl.zpl, /^\^XA/);
+  await assert.rejects(parseGs1Scan(client, 'wh', ''), /required/);
+  await assert.rejects(requestZplLabels(client, 'wh', []), /1–200/);
+  assert.deepEqual(calls.map(c => c[1]), ['/v1/warehouses/wh/scans/parse', '/v1/warehouses/wh/labels']);
 });

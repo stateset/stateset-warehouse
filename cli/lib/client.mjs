@@ -25,18 +25,38 @@ export async function tokenFromEnv(env = process.env) {
   if (!token || /\s/.test(token)) throw new Error('Set WMS_TOKEN or WMS_TOKEN_FILE to an operator bearer credential');
   return token;
 }
+export function timeoutFromEnv(raw, fallback = 30000) {
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1000 || value > 300000) {
+    throw new Error('WMS_TUI_TIMEOUT_MS must be an integer between 1000 and 300000');
+  }
+  return value;
+}
 export class Client {
   #token;
-  constructor(origin, token, { fetchImpl = fetch, timeoutMs = 15000 } = {}) {
-    this.origin = originUrl(origin); this.#token = token; this.fetch = fetchImpl; this.timeoutMs = timeoutMs;
+  #reloadToken;
+  constructor(origin, token, { fetchImpl = fetch, timeoutMs = 30000, reloadToken = null } = {}) {
+    this.origin = originUrl(origin); this.#token = token; this.#reloadToken = reloadToken; this.fetch = fetchImpl; this.timeoutMs = timeoutMs;
   }
-  async call(method, path, body) {
-    if (!path.startsWith('/v1/') || path.startsWith('//') || new URL(path, this.origin).origin !== this.origin) throw new Error('Invalid WMS API path');
-    const response = await this.fetch(new URL(path, this.origin), {
+  async #send(method, path, body) {
+    return this.fetch(new URL(path, this.origin), {
       method, redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
       headers: { authorization: `Bearer ${this.#token}`, accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
     });
+  }
+  async call(method, path, body) {
+    if (!path.startsWith('/v1/') || path.startsWith('//') || new URL(path, this.origin).origin !== this.origin) throw new Error('Invalid WMS API path');
+    let response = await this.#send(method, path, body);
+    if (response.status === 401 && method === 'GET' && this.#reloadToken) {
+      const refreshed = await this.#reloadToken().catch(() => null);
+      if (refreshed && refreshed !== this.#token) {
+        await response.body?.cancel?.().catch(() => {});
+        this.#token = refreshed;
+        response = await this.#send(method, path, body);
+      }
+    }
     // Bound response memory even when a server or proxy misbehaves.
     const reader = response.body?.getReader(); const chunks = []; let bytes = 0;
     if (reader) {
@@ -47,7 +67,13 @@ export class Client {
         }
       } finally { await reader.cancel().catch(() => {}); }
     }
-    const data = parseJson(Buffer.concat(chunks).toString('utf8'));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let data;
+    if (response.ok) {
+      data = parseJson(raw);
+    } else {
+      try { data = parseJson(raw); } catch { data = { error: safeText(raw.trim().slice(0, 240) || `HTTP ${response.status} error`) }; }
+    }
     return { status: response.status, ok: response.ok, data };
   }
   async read(path) {

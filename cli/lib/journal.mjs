@@ -10,10 +10,38 @@ const key = scope => hash(JSON.stringify([scope.origin, scope.tenant, scope.acto
 function validScope(scope) {
   if (!scope || !['origin', 'tenant', 'actor', 'warehouse'].every(k => typeof scope[k] === 'string' && scope[k])) throw new Error('Incomplete original request scope');
 }
-async function directory(name) {
+async function resolveAncestor(dir) {
+  const absolute = path.resolve(dir);
+  const missing = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = await fs.realpath(current);
+      if (missing.length) {
+        const target = path.join(real, ...missing.reverse());
+        await fs.mkdir(target, { recursive: true, mode: 0o700 });
+        return target;
+      }
+      return real;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+async function directory(name, root = name) {
   const absolute = path.resolve(name);
-  let current = path.parse(absolute).root;
-  for (const part of absolute.slice(current.length).split(path.sep).filter(Boolean)) {
+  const rootAbs = path.resolve(root);
+  // Canonicalize existing OS-level ancestors above the journal root (e.g. macOS
+  // /var -> /private/var) while strictly refusing symlinks at or below root.
+  const parentReal = await resolveAncestor(path.dirname(rootAbs));
+  const relative = path.relative(path.dirname(rootAbs), absolute);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Recovery directory escapes journal root');
+  let current = parentReal;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
     current = path.join(current, part);
     let created = false;
     await fs.mkdir(current, { mode: 0o700 }).then(() => { created = true; }).catch(e => { if (e.code !== 'EEXIST') throw e; });
@@ -23,7 +51,7 @@ async function directory(name) {
     // Syncing only the request directory does not durably publish its ancestors.
     if (created) await syncDirectory(path.dirname(current));
   }
-  const stat = await fs.stat(absolute);
+  const stat = await fs.stat(current);
   if ((stat.mode & 0o077) || stat.uid !== process.getuid()) throw new Error('Recovery directory must be owned by this user with mode 0700');
 }
 async function syncDirectory(name) {
@@ -60,8 +88,8 @@ export class Journal {
     // Serialize once. This exact body is retained across all uncertain attempts.
     const body = JSON.stringify(request); const checked = parseJson(body);
     if (!uuid.test(checked.request_id) || !Number.isSafeInteger(checked.expected_version) || checked.expected_version < 0 || !checked.command?.type) throw new Error('Invalid original request');
-    await directory(this.root);
-    const parent = path.join(this.root, key(scope)); await directory(parent);
+    await directory(this.root, this.root);
+    const parent = path.join(this.root, key(scope)); await directory(parent, this.root);
     const dir = path.join(parent, request.request_id); await fs.mkdir(dir, { mode: 0o700 }); await syncDirectory(parent);
     await this.publish(dir, '000000-original.json', { schema: 2, stage: 'original', scope, body, body_sha256: hash(body), created_at: new Date().toISOString() });
     return this.load(dir);
@@ -69,7 +97,7 @@ export class Journal {
   async load(dir) {
     const absolute = path.resolve(dir);
     if (path.dirname(path.dirname(absolute)) !== this.root || !uuid.test(path.basename(absolute))) throw new Error('Invalid recovery journal path');
-    await directory(absolute);
+    await directory(absolute, this.root);
     const names = (await fs.readdir(absolute)).filter(n => !n.startsWith('.pending-')).sort();
     if (!names.length || names[0] !== '000000-original.json') throw new Error('Incomplete recovery journal: no original request');
     const events = []; let previous = null;
@@ -106,10 +134,10 @@ export class Journal {
     return this.load(record.dir);
   }
   async list(scope) {
-    validScope(scope); await directory(this.root);
+    validScope(scope); await directory(this.root, this.root);
     const parent = path.join(this.root, key(scope));
     try { await fs.lstat(parent); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
-    await directory(parent);
+    await directory(parent, this.root);
     const records = [];
     for (const name of (await fs.readdir(parent)).sort()) {
       if (!uuid.test(name)) throw new Error('Unexpected recovery directory entry');
@@ -119,11 +147,11 @@ export class Journal {
   }
   async listForIdentity(identity) {
     if (!['origin', 'tenant', 'actor'].every(k => typeof identity[k] === 'string' && identity[k])) throw new Error('Incomplete recovery identity');
-    await directory(this.root);
+    await directory(this.root, this.root);
     const records = [];
     for (const name of (await fs.readdir(this.root)).sort()) {
       if (!/^[a-f0-9]{64}$/.test(name)) throw new Error('Unexpected recovery scope directory');
-      const parent = path.join(this.root, name); await directory(parent);
+      const parent = path.join(this.root, name); await directory(parent, this.root);
       for (const id of (await fs.readdir(parent)).sort()) {
         const record = await this.load(path.join(parent, id));
         if (['origin', 'tenant', 'actor'].every(k => record.original.scope[k] === identity[k])) records.push(record);
@@ -165,6 +193,12 @@ export async function sendOriginal(client, journal, record) {
   }
   if (response.status === 409 && rejectionMatches(response.data?.command_outcome, record)) {
     return journal.append(record, 'not_committed', { response: response.data });
+  }
+  const attempts = record.events.filter(event => event.stage === 'send_intent').length;
+  // First-attempt client rejections (role, validation, unknown target) happen
+  // before any database commit; clearing them avoids permanently wedging the operator.
+  if (attempts === 1 && [400, 403, 404, 422].includes(response.status)) {
+    return journal.append(record, 'not_committed', { http_status: response.status, response: response.data });
   }
   return journal.append(record, 'uncertain', { http_status: response.status, response: response.data });
 }

@@ -12,7 +12,27 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+static HTTP_2XX: AtomicU64 = AtomicU64::new(0);
+static HTTP_4XX: AtomicU64 = AtomicU64::new(0);
+static HTTP_5XX: AtomicU64 = AtomicU64::new(0);
+static HTTP_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_http(status: u16) {
+    match status {
+        200..=399 => HTTP_2XX.fetch_add(1, Ordering::Relaxed),
+        400..=499 => HTTP_4XX.fetch_add(1, Ordering::Relaxed),
+        _ => HTTP_5XX.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+pub(crate) fn record_http_timeout() {
+    HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+}
 
 const DESTINATIONS: [&str; 2] = ["oms", "tms"];
 const OUTBOX_STATUSES: [&str; 4] = ["pending", "delivering", "delivered", "dead_letter"];
@@ -139,12 +159,17 @@ struct Snapshot {
     warehouses: Warehouses,
 }
 
-fn role(identity: &Identity, admin_only: bool) -> Result<()> {
-    if identity.role != "admin" && (admin_only || identity.role != "operator") {
+fn role(identity: &Identity, metrics_only: bool) -> Result<()> {
+    let allowed = if metrics_only {
+        matches!(identity.role.as_str(), "admin" | "metrics")
+    } else {
+        matches!(identity.role.as_str(), "admin" | "operator")
+    };
+    if !allowed {
         return Err(Error::new(
             403,
-            if admin_only {
-                "Operations metrics require a warehouse administrator"
+            if metrics_only {
+                "Operations metrics require a warehouse administrator or metrics credential"
             } else {
                 "Operations health requires a warehouse operator or administrator"
             },
@@ -153,10 +178,15 @@ fn role(identity: &Identity, admin_only: bool) -> Result<()> {
     Ok(())
 }
 
-async fn snapshot(app: &App, tenant: &str, page: &Page) -> Result<Snapshot> {
+async fn snapshot(
+    app: &App,
+    tenant: &str,
+    page: &Page,
+    include_warehouses: bool,
+) -> Result<Snapshot> {
     let mut result = tokio::time::timeout(
         Duration::from_secs(5),
-        read_snapshot(&app.store, tenant, page),
+        read_snapshot(&app.store, tenant, page, include_warehouses),
     )
     .await
     .map_err(|_| Error::new(503, "Operations snapshot timed out; retry the read"))??;
@@ -173,7 +203,12 @@ async fn snapshot(app: &App, tenant: &str, page: &Page) -> Result<Snapshot> {
     Ok(result)
 }
 
-async fn read_snapshot(store: &Store, tenant: &str, page: &Page) -> Result<Snapshot> {
+async fn read_snapshot(
+    store: &Store,
+    tenant: &str,
+    page: &Page,
+    include_warehouses: bool,
+) -> Result<Snapshot> {
     let mut tx = store.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -189,9 +224,9 @@ async fn read_snapshot(store: &Store, tenant: &str, page: &Page) -> Result<Snaps
          count(*) FILTER(WHERE (o.status='pending' AND o.due_at<=now()) OR (o.status='delivering' AND o.lease_until<=now())) AS due, \
          count(*) FILTER(WHERE o.status='delivering' AND o.lease_until>now()) AS active_leases, \
          count(*) FILTER(WHERE o.status='delivering' AND o.lease_until<=now()) AS expired_leases, \
-         greatest(0,floor(extract(epoch FROM now()-min(e.created_at))))::bigint AS oldest_age_seconds, \
+         COALESCE(greatest(0,floor(extract(epoch FROM now()-min(e.created_at)))),0)::bigint AS oldest_age_seconds, \
          COALESCE(greatest(0,floor(extract(epoch FROM now()-min(CASE WHEN o.status='pending' AND o.due_at<=now() THEN o.due_at WHEN o.status='delivering' AND o.lease_until<=now() THEN o.lease_until END)))),0)::bigint AS oldest_due_age_seconds \
-         FROM wms_outbox o JOIN wms_events e ON e.id=o.event_id AND e.tenant=o.tenant \
+         FROM wms_outbox o LEFT JOIN wms_events e ON o.status<>'delivered' AND e.id=o.event_id AND e.tenant=o.tenant \
          WHERE o.tenant=$1 GROUP BY o.destination,o.status",
     )
     .bind(tenant)
@@ -313,28 +348,33 @@ async fn read_snapshot(store: &Store, tenant: &str, page: &Page) -> Result<Snaps
             .bind(tenant)
             .fetch_one(&mut *tx)
             .await?;
-    let rows = sqlx::query(
-        "SELECT w.warehouse_id,w.version,(SELECT count(*) FROM wms_exceptions e WHERE e.tenant=w.tenant AND e.warehouse_id=w.warehouse_id AND e.status='open') AS open_exceptions \
-         FROM wms_warehouses w WHERE w.tenant=$1 AND ($2::text IS NULL OR w.warehouse_id>$2) ORDER BY w.warehouse_id LIMIT $3",
-    )
-    .bind(tenant)
-    .bind(&page.after)
-    .bind(page.limit + 1)
-    .fetch_all(&mut *tx)
-    .await?;
-    let has_more = rows.len() > page.limit as usize;
-    let items = rows
-        .into_iter()
-        .take(page.limit as usize)
-        .map(|r| Warehouse {
-            warehouse_id: r.get("warehouse_id"),
-            version: r.get("version"),
-            open_exceptions: r.get("open_exceptions"),
-        })
-        .collect::<Vec<_>>();
-    let next_after = has_more
-        .then(|| items.last().map(|w| w.warehouse_id.clone()))
-        .flatten();
+    let (items, next_after) = if include_warehouses {
+        let rows = sqlx::query(
+            "SELECT w.warehouse_id,w.version,(SELECT count(*) FROM wms_exceptions e WHERE e.tenant=w.tenant AND e.warehouse_id=w.warehouse_id AND e.status='open') AS open_exceptions \
+             FROM wms_warehouses w WHERE w.tenant=$1 AND ($2::text IS NULL OR w.warehouse_id>$2) ORDER BY w.warehouse_id LIMIT $3",
+        )
+        .bind(tenant)
+        .bind(&page.after)
+        .bind(page.limit + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+        let has_more = rows.len() > page.limit as usize;
+        let items = rows
+            .into_iter()
+            .take(page.limit as usize)
+            .map(|r| Warehouse {
+                warehouse_id: r.get("warehouse_id"),
+                version: r.get("version"),
+                open_exceptions: r.get("open_exceptions"),
+            })
+            .collect::<Vec<_>>();
+        let next_after = has_more
+            .then(|| items.last().map(|w| w.warehouse_id.clone()))
+            .flatten();
+        (items, next_after)
+    } else {
+        (Vec::new(), None)
+    };
     tx.commit().await?;
     Ok(Snapshot {
         schema_version: 1,
@@ -357,7 +397,7 @@ async fn health(
 ) -> Result<Json<Snapshot>> {
     role(&identity, false)?;
     page.validate()?;
-    Ok(Json(snapshot(&app, &identity.tenant, &page).await?))
+    Ok(Json(snapshot(&app, &identity.tenant, &page, true).await?))
 }
 
 fn metric_header(output: &mut String, name: &str, description: &str) {
@@ -498,7 +538,7 @@ async fn metrics(
     Query(_query): Query<NoQuery>,
 ) -> Result<([(header::HeaderName, &'static str); 1], String)> {
     role(&identity, true)?;
-    let snapshot = snapshot(&app, &identity.tenant, &Page::default()).await?;
+    let snapshot = snapshot(&app, &identity.tenant, &Page::default(), false).await?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -508,9 +548,31 @@ async fn metrics(
     ))
 }
 
+async fn runtime(
+    State(app): State<App>,
+    Extension(identity): Extension<Identity>,
+    Query(_query): Query<NoQuery>,
+) -> Result<Json<serde_json::Value>> {
+    role(&identity, true)?;
+    Ok(Json(serde_json::json!({
+        "schema_version": 1,
+        "db_pool": {
+            "connections": app.store.pool.size(),
+            "idle": app.store.pool.num_idle(),
+        },
+        "http": {
+            "ok_2xx_3xx": HTTP_2XX.load(Ordering::Relaxed),
+            "client_4xx": HTTP_4XX.load(Ordering::Relaxed),
+            "server_5xx": HTTP_5XX.load(Ordering::Relaxed),
+            "timeouts": HTTP_TIMEOUTS.load(Ordering::Relaxed),
+        }
+    })))
+}
+
 /// Merge below the main API authentication middleware.
 pub fn router() -> Router<App> {
     Router::new()
         .route("/v1/operations/health", get(health))
         .route("/v1/operations/metrics", get(metrics))
+        .route("/v1/operations/runtime", get(runtime))
 }

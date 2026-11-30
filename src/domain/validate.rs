@@ -92,6 +92,14 @@ impl State {
         let mut products = BTreeSet::new();
         for p in &self.products {
             text(&p.sku, "SKU")?;
+            if p.weight_grams.is_some_and(|v| v <= 0)
+                || p.length_mm.is_some_and(|v| v <= 0)
+                || p.width_mm.is_some_and(|v| v <= 0)
+                || p.height_mm.is_some_and(|v| v <= 0)
+                || p.min_shelf_life_days.is_some_and(|v| v < 0)
+            {
+                return Err("Invalid product dimensions, weight, or shelf-life threshold".into());
+            }
             if !products.insert(p.sku.as_str()) {
                 return Err("Duplicate product identity".into());
             }
@@ -105,6 +113,14 @@ impl State {
             }
             if l.kind == "staging" && l.code != "STAGE-01" {
                 return Err("Unknown staging location".into());
+            }
+            if l.code == "STAGE-01" && l.inactive {
+                return Err("STAGE-01 cannot be inactive".into());
+            }
+            if l.max_weight_grams.is_some_and(|v| v <= 0)
+                || l.max_volume_cm3.is_some_and(|v| v <= 0)
+            {
+                return Err("Invalid location weight or volume capacity".into());
             }
         }
         let product = |sku: &str| -> Result<()> {

@@ -2086,6 +2086,7 @@ export default function App({ auth }: { auth?: WarehouseAuth }) {
                   lowStock={lowStock}
                   matches={matches}
                   moveStock={moveStock}
+                  onRefresh={() => refresh(s.warehouse.id)}
                   clearSearch={() => setSearch("")}
                   request={request}
                   s={s}
@@ -2174,8 +2175,12 @@ export default function App({ auth }: { auth?: WarehouseAuth }) {
               )}
               {tab === "locations" && (
                 <LocationsTab
+                  admin={admin}
+                  disabled={disabled || loading}
                   matches={matches}
                   navigate={navigate}
+                  onSubmit={submit}
+                  request={request}
                   s={s}
                   setSearch={setSearch}
                 />

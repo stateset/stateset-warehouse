@@ -171,6 +171,13 @@ impl Store {
         let items: Vec<Value> = rows.into_iter().map(|r| Ok(json!({"warehouse":r.try_get::<Value,_>("metadata")?,"version":r.try_get::<i64,_>("version")?}))).collect::<Result<_>>()?;
         Ok(json!({"warehouses":items,"next_after":next}))
     }
+    pub(crate) async fn load_snapshot_state(
+        c: &mut PgConnection,
+        t: &str,
+        w: &str,
+    ) -> Result<State> {
+        Self::load(c, t, w, None, true).await
+    }
     pub async fn state(&self, t: &str, w: &str) -> Result<State> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -293,6 +300,38 @@ impl Store {
     }
     pub async fn reconciliation(&self, t: &str, w: &str) -> Result<Value> {
         self.reconciliation_within(t, w, None).await
+    }
+    pub async fn reconciliation_filtered(
+        &self,
+        t: &str,
+        w: &str,
+        only_failures: bool,
+    ) -> Result<Value> {
+        let mut report = self.reconciliation_within(t, w, None).await?;
+        if !only_failures {
+            return Ok(report);
+        }
+        let keys = [
+            "rows",
+            "receipts",
+            "returns",
+            "receipt_cancellations",
+            "shipments",
+            "transfers",
+            "packages",
+        ];
+        let mut counts = serde_json::Map::new();
+        for key in keys {
+            if let Some(arr) = report.get_mut(key).and_then(Value::as_array_mut) {
+                counts.insert(key.to_string(), json!(arr.len()));
+                arr.retain(|entry| entry["ok"] != true);
+            }
+        }
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("only_failures".into(), json!(true));
+            obj.insert("checked_counts".into(), Value::Object(counts));
+        }
+        Ok(report)
     }
     /// The complete proof in one read-only snapshot. `statement_timeout`
     /// replaces the connection's 10-second deadline for this transaction only;
@@ -511,5 +550,9 @@ impl Store {
 
 mod execute;
 mod load;
+pub mod queries;
 mod save;
 mod startup;
+pub use queries::{
+    LocationPageQuery, OrderPageQuery, ProductPageQuery, ReceiptPageQuery, StockPageQuery,
+};

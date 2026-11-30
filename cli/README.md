@@ -74,15 +74,24 @@ Serial capture shows progress, target group, physical bin/move context and recen
 
 Forms capture a warehouse version before collecting work and retain it through submission. Creating a facility generates a new facility identity at version zero; a successful creation selects that facility. Concurrent facility work can cause a safe conflict; review again only after the previous original request is definitively resolved. Replenishment planning and native OMS/TMS writeback remain available through the dashboard/API/MCP.
 
-### Planned work and carrier labels
+### Planned work, floor wave queues, blind counts, return QC and labels
 
-**Planned work** is the last item in the operations center (22). It loads a server plan:
+**Planned work** (menu 22) loads a server plan:
 - directed putaway;
-- batch picking;
+- batch picking (ordered by serpentine `pick_sequence`, then natural bin order);
 - cycle counts due;
 - replenishment due under the saved rules.
 
-Choosing a task opens it in the normal reviewed, journaled save, with serial scanning where needed. A cycle count asks for the observed quantity first and never shows the expected one. Plans reserve and move nothing.
+Choosing a task opens it in the normal reviewed, journaled save, with serial scanning where needed. For due cycle counts, administrators post canonical `count_stock` commands while non-admin operators submit blind count observations (`POST /counts/observations`) without seeing system quantities. Plans reserve and move nothing.
+
+Menus 23–27 extend floor execution directly from the terminal:
+- **23 — Scan GS1 barcode**: parses GS1-128 / DataMatrix (preserving `0x1D` FNC1 separators) and bracketed AIs including GTIN, lot, expiry, serial, weights, and logistics AIs.
+- **24 — Print ZPL labels**: generates 203 dpi ZPL for bins, SKUs, packages, active carrier labels, and serials, with optional `0600` file export.
+- **25 — Floor work queue**: atomically claims the next open/expired wave task (`POST /wave-tasks/claim-next`), executes its canonical command with receipt-verified completion, or releases it back to the queue.
+- **26 — Blind cycle count & variance approvals**: lets operators submit blind physical count observations and lets administrators approve (posting canonical `count_stock`) or reject pending variances.
+- **27 — Return QC dispositions**: inspects received customer return lines and records append-only `restock`, `quarantine`, `refurbish`, or `scrap` dispositions.
+
+Administrators also have typed `update_product` and `update_location` forms under **Record observed warehouse work** for dimensions, weight, minimum shelf life, serpentine `pick_sequence`, bin limits, and safe deactivation.
 
 On a shipment package row, **Carrier labels** lists the package's labels. On an open package, operators and administrators can **Record carrier label**: they type the carrier, service, tracking number, optional exact rate and the HTTPS label link the carrier issued. Recording is not a handoff. Labels aren't journaled commands, so if a response is lost, list the package's labels before retrying.
 

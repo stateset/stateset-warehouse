@@ -5,8 +5,22 @@ export type Product = {
   name: string;
   category: string;
   reorder_point: number;
+  weight_grams?: number | null;
+  length_mm?: number | null;
+  width_mm?: number | null;
+  height_mm?: number | null;
+  min_shelf_life_days?: number | null;
+  inactive?: boolean;
 };
-export type Location = { code: string; zone: string; kind: string };
+export type Location = {
+  code: string;
+  zone: string;
+  kind: string;
+  pick_sequence?: number | null;
+  max_weight_grams?: number | null;
+  max_volume_cm3?: number | null;
+  inactive?: boolean;
+};
 export type Stock = {
   sku: string;
   lot: string;

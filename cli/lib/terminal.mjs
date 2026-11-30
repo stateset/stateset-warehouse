@@ -44,8 +44,8 @@ export class Terminal {
     return this.colors && codes[tone] ? `\x1b[${codes[tone]}m${safeText(text)}\x1b[0m` : safeText(text);
   }
   line(text = '', tone = '') { for (const line of wrap(text, this.columns)) this.print(this.style(line, tone)); }
-  async ask(prompt) {
-    if (this.keys) return this.keys.read(prompt);
+  async ask(prompt, options) {
+    if (this.keys) return this.keys.read(prompt, false, {}, undefined, options);
     if (this.closed && !this.lines.length) return null;
     this.output.write(prompt);
     if (this.lines.length) return this.lines.shift();

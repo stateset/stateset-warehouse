@@ -134,6 +134,12 @@ fn context(state: &mut State, order: &str) -> domain::Result<()> {
     if ["shipped", "cancelled", "closed_partial"].contains(&state.orders[i].status.as_str()) {
         return Err("Completed fulfillment cannot change packing or allocation".into());
     }
+    if state.orders[i].shipment_mode.is_none() && state.orders[i].status == "packed" {
+        return Err(
+            "Whole-order packed shipment cannot switch to package mode; return staged units first"
+                .into(),
+        );
+    }
     state.orders[i].shipment_mode = Some("packages".into());
     Ok(())
 }
@@ -188,7 +194,7 @@ pub(crate) fn apply(state: &mut State, command: &Command, actor: &str) -> domain
                     .filter(|(_, b)| {
                         b.sku == line.sku
                             && b.on_hand > b.reserved
-                            && crate::lot_control::eligible(state, &b.sku, &b.lot)
+                            && crate::lot_control::eligible_for_allocation(state, &b.sku, &b.lot)
                             && state
                                 .locations
                                 .iter()

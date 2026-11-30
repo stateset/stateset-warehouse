@@ -101,8 +101,30 @@ pub fn availability_at(state: &State, sku: &str, lot: &str, at: DateTime<Utc>) -
         Availability::Available
     }
 }
-pub(crate) fn eligible(state: &State, sku: &str, lot: &str) -> bool {
-    availability_at(state, sku, lot, state.quality_time()) == Availability::Available
+/// Allocation eligibility also enforces product-level minimum remaining shelf life.
+pub(crate) fn eligible_for_allocation(state: &State, sku: &str, lot: &str) -> bool {
+    let at = state.quality_time();
+    if availability_at(state, sku, lot, at) != Availability::Available {
+        return false;
+    }
+    let Some(min_days) = state
+        .products
+        .iter()
+        .find(|p| p.sku == sku)
+        .and_then(|p| p.min_shelf_life_days)
+    else {
+        return true;
+    };
+    let Some(expires) = state
+        .lot_controls
+        .iter()
+        .find(|c| c.sku == sku && c.lot == lot)
+        .and_then(|c| c.expires_at.as_deref())
+        .and_then(|v| expiry(v).ok())
+    else {
+        return true;
+    };
+    expires >= at + chrono::Duration::days(min_days)
 }
 pub(crate) fn require(state: &State, sku: &str, lot: &str) -> domain::Result<()> {
     let status = availability_at(state, sku, lot, state.quality_time());

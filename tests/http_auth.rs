@@ -236,3 +236,193 @@ async fn warehouse_directory_rejects_bad_or_scope_override_queries_without_datab
         );
     }
 }
+
+#[tokio::test]
+async fn metrics_role_is_isolated_to_metrics_and_runtime_endpoints() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        .expect("lazy pool");
+    let app = router(App {
+        store: Store { pool },
+        credentials: Arc::new(vec![
+            (
+                "metrics-scraper-key".into(),
+                Identity {
+                    tenant: "tenant-a".into(),
+                    actor: "scraper:prom".into(),
+                    role: "metrics".into(),
+                },
+            ),
+            (
+                "viewer-key".into(),
+                Identity {
+                    tenant: "tenant-a".into(),
+                    actor: "reader:bob".into(),
+                    role: "viewer".into(),
+                },
+            ),
+        ]),
+        demo: false,
+        connections: Connections::default(),
+    });
+    // Metrics role can read runtime telemetry without touching warehouse data.
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/operations/runtime")
+                .header("Authorization", "Bearer metrics-scraper-key")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(ok.into_body())
+        .await
+        .expect("body")
+        .to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["schema_version"], 1);
+    assert!(json["db_pool"]["connections"].is_number());
+    assert!(json["http"]["ok_2xx_3xx"].is_number());
+
+    // Viewer cannot read runtime telemetry.
+    let denied_viewer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/operations/runtime")
+                .header("Authorization", "Bearer viewer-key")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(denied_viewer.status(), StatusCode::FORBIDDEN);
+
+    // Metrics role cannot access warehouses, session, commands, or MCP.
+    for (method, path) in [
+        ("GET", "/v1/session"),
+        ("GET", "/v1/warehouses"),
+        ("GET", "/v1/warehouses/wh-main"),
+        ("POST", "/v1/warehouses/wh-main/commands"),
+        ("POST", "/mcp"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Authorization", "Bearer metrics-scraper-key")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn rate_limiter_enforces_per_principal_burst_with_retry_after() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        .expect("lazy pool");
+    let app = router(App {
+        store: Store { pool },
+        credentials: Arc::new(vec![
+            (
+                "alice-key".into(),
+                Identity {
+                    tenant: "tenant-a".into(),
+                    actor: "alice".into(),
+                    role: "viewer".into(),
+                },
+            ),
+            (
+                "bob-key".into(),
+                Identity {
+                    tenant: "tenant-a".into(),
+                    actor: "bob".into(),
+                    role: "viewer".into(),
+                },
+            ),
+        ]),
+        demo: false,
+        connections: Connections::default(),
+    });
+    let mut saw_429 = false;
+    for _ in 0..220 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/warehouses/wh-main/replenishment/plan")
+                    .header("Authorization", "Bearer alice-key")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"rules":[]}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(resp.headers()["retry-after"], "1");
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(saw_429, "exhausting principal burst must trigger HTTP 429");
+
+    // Separate principal on the same router keeps its own independent bucket.
+    let bob = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/warehouses/wh-main/replenishment/plan")
+                .header("Authorization", "Bearer bob-key")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"rules":[]}"#))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(bob.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn carrier_label_validation_blocks_ssrf_and_metadata_urls() {
+    use stateset_warehouse::carrier_labels::{validate, Label, RecordRequest};
+    for bad in [
+        "https://169.254.169.254/latest/meta-data",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://10.0.0.5/internal-label.pdf",
+        "https://127.0.0.1/local-label.pdf",
+        "https://[::ffff:169.254.169.254]/meta",
+    ] {
+        let req = RecordRequest {
+            carrier: "UPS".into(),
+            service: "Ground".into(),
+            tracking_number: "1Z999AA10123456784".into(),
+            rate: None,
+            carton: None,
+            label: Label::Url { url: bad.into() },
+        };
+        let err = validate(&req).expect_err(&format!("expected SSRF block for {bad}"));
+        assert_eq!(err.status, 422, "{bad}: {}", err.message);
+    }
+    let ok_req = RecordRequest {
+        carrier: "UPS".into(),
+        service: "Ground".into(),
+        tracking_number: "1Z999AA10123456784".into(),
+        rate: None,
+        carton: None,
+        label: Label::Url {
+            url: "https://labels.example.com/1Z999AA10123456784.pdf".into(),
+        },
+    };
+    assert!(validate(&ok_req).is_ok());
+}

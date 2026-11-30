@@ -114,3 +114,96 @@ test("real browser and Postgres run putaway, batch picking, blind cycle counts a
 
   expect(errors).toEqual([]);
 });
+
+test("real browser and Postgres run work queues, blind count approvals, and master data editors", async ({
+  page,
+}) => {
+  test.setTimeout(150000);
+  page.setDefaultTimeout(10000);
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const sku = `APLUS-${suffix}`;
+  const lot = `LOT-${suffix}`;
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const navigate = async (name: string) =>
+    page.getByRole("button", { name, exact: true }).click();
+  const saved = async () => expect(page.getByRole("dialog")).toHaveCount(0);
+  const panel = (name: string) =>
+    page.locator("details.workflow-panel").filter({
+      has: page.locator("summary", { hasText: name }),
+    });
+  const open = async (name: string) => {
+    const details = panel(name);
+    if (!(await details.evaluate((d) => (d as HTMLDetailsElement).open)))
+      await details.locator("summary").click();
+    return details;
+  };
+
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Open synthetic demo", exact: true })
+    .click();
+
+  // 1. Create SKU and update weight/dimensions/min shelf-life via ProductEditorPanel.
+  await navigate("Inventory");
+  await page.getByRole("button", { name: "Add product", exact: true }).click();
+  await page.getByLabel("SKU", { exact: true }).fill(sku);
+  await page.getByLabel("Product name", { exact: true }).fill("Live A+ SKU");
+  await page.getByRole("button", { name: "Create product", exact: true }).click();
+  await saved();
+
+  const prodEditor = await open("Edit product master & dimensions");
+  await prodEditor.getByLabel("Edit product SKU", { exact: true }).selectOption(sku);
+  await prodEditor.getByLabel("Unit weight grams", { exact: true }).fill("300");
+  await prodEditor.getByLabel("Length mm", { exact: true }).fill("100");
+  await prodEditor.getByLabel("Width mm", { exact: true }).fill("80");
+  await prodEditor.getByLabel("Height mm", { exact: true }).fill("50");
+  await prodEditor.getByLabel("Minimum shelf-life days", { exact: true }).fill("14");
+  await prodEditor.getByRole("button", { name: "Save product", exact: true }).click();
+  await expect(prodEditor.getByRole("status")).toContainText(`Updated product master for ${sku}`);
+
+  // 2. Receive 3 units into RECV-01.
+  await navigate("Receiving");
+  await page.getByRole("button", { name: "New receipt", exact: true }).click();
+  await page.getByLabel("Receipt reference", { exact: true }).fill(`RCV-AP-${suffix}`);
+  await page.getByLabel("Supplier", { exact: true }).fill("Live A+ Supplier");
+  await page.getByLabel("SKU line 1", { exact: true }).selectOption(sku);
+  await page.getByLabel("Lot line 1", { exact: true }).fill(lot);
+  await page.getByLabel("Quantity line 1", { exact: true }).fill("3");
+  await page.getByRole("button", { name: "Create receipt", exact: true }).click();
+  await saved();
+  await page.getByRole("button", { name: `RCV-AP-${suffix}`, exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Receive goods", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Confirm receipt", exact: true }).click();
+  await saved();
+
+  // 3. Floor work queue: create putaway wave, claim next task, execute & complete.
+  await navigate("Inventory");
+  const wq = await open("Floor work queue");
+  await wq.getByLabel("Wave label", { exact: true }).fill(`Wave-${suffix}`);
+  await wq.getByLabel("Pack station", { exact: true }).fill("PACK-01");
+  await wq.getByRole("button", { name: "Create work batch", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText(`Created work batch "Wave-${suffix}"`);
+  await wq.getByRole("button", { name: "Claim next task", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText("Claimed putaway task");
+  const myTask = wq.locator(".workflow-task").filter({ hasText: sku }).first();
+  await myTask.getByRole("button", { name: "Execute & complete", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText("Completed putaway task");
+
+  // 4. Blind count observation & admin approval.
+  const cr = await open("Blind count observations & approvals");
+  await cr.getByLabel("Blind count SKU", { exact: true }).selectOption(sku);
+  await cr.getByLabel("Blind count lot", { exact: true }).fill(lot);
+  await cr.getByLabel("Blind count location", { exact: true }).selectOption("RECV-01");
+  await cr.getByLabel("Blind count quantity", { exact: true }).fill("2");
+  await cr.getByRole("button", { name: "Submit blind count", exact: true }).click();
+  await expect(cr.getByRole("status")).toContainText("supervisor variance review");
+  const obsRow = cr.locator(".workflow-task").filter({ hasText: sku }).first();
+  await obsRow.getByRole("button", { name: "Approve & post", exact: true }).click();
+  await expect(cr.getByRole("status")).toContainText("Approved variance and posted stock count");
+
+  expect(errors).toEqual([]);
+});

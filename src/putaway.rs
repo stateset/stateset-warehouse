@@ -1,11 +1,13 @@
 //! Directed putaway: suggest a storage bin for stock waiting in receiving.
 //! Suggestions reserve and move nothing; each task is an ordinary reviewed
 //! `move_stock` command that an operator confirms through the command journal.
-//! Configured unit/SKU capacity is checked; operators still confirm physical fit.
+//! Putaway respects administrator-configured unit and distinct-SKU bin limits,
+//! and keeps quarantined/expired lots separated from clean sellable stock.
 use crate::{
     api::App,
     concurrency,
     domain::{self, Command, State},
+    lot_control::{self, Availability},
     master_data::{self, Capacity},
     store::{Error, Identity},
 };
@@ -80,6 +82,25 @@ pub(crate) fn plan_source(
     capacity: &BTreeMap<String, Capacity>,
     source: Option<(&str, i64)>,
 ) -> domain::Result<Value> {
+    plan_at_source(state, request, capacity, chrono::Utc::now(), source)
+}
+
+pub fn plan_at(
+    state: &State,
+    request: &PlanRequest,
+    capacity: &BTreeMap<String, Capacity>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> domain::Result<Value> {
+    plan_at_source(state, request, capacity, at, None)
+}
+
+fn plan_at_source(
+    state: &State,
+    request: &PlanRequest,
+    capacity: &BTreeMap<String, Capacity>,
+    at: chrono::DateTime<chrono::Utc>,
+    source: Option<(&str, i64)>,
+) -> domain::Result<Value> {
     state.validate()?;
     let receiving: BTreeSet<&str> = state
         .locations
@@ -109,11 +130,16 @@ pub(crate) fn plan_source(
     if request.from.len() > 100 || request.skus.len() > 100 || request.exclude.len() > 1000 {
         return Err("Select at most 100 bins, 100 SKUs and 1,000 exclusions".into());
     }
+    for bin in &request.exclude {
+        if !state.locations.iter().any(|l| l.code == *bin) {
+            return Err(format!("Excluded location {bin} not found"));
+        }
+    }
     let exclude: BTreeSet<&str> = request.exclude.iter().map(String::as_str).collect();
     let storage: Vec<_> = state
         .locations
         .iter()
-        .filter(|l| l.kind == "storage" && !exclude.contains(l.code.as_str()))
+        .filter(|l| l.kind == "storage" && !l.inactive && !exclude.contains(l.code.as_str()))
         .collect();
     // Stock already planned into a bin by this plan counts as occupying it.
     let mut occupied: BTreeMap<&str, BTreeSet<(String, String)>> = BTreeMap::new();
@@ -137,19 +163,51 @@ pub(crate) fn plan_source(
         })
         .collect();
     sources.sort_by(|a, b| (&a.location, &a.sku, &a.lot).cmp(&(&b.location, &b.sku, &b.lot)));
-    // Units already in each bin, plus what this plan has put there.
+    // Units, weight (grams), and volume (cm³) already in each bin, plus what this plan puts there.
     let mut units: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut weights: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut volumes: BTreeMap<&str, i64> = BTreeMap::new();
     for s in &state.stocks {
         *units.entry(s.location.as_str()).or_default() += s.on_hand;
+        if s.on_hand > 0 {
+            if let Some(p) = state.products.iter().find(|p| p.sku == s.sku) {
+                if let Some(g) = p.weight_grams {
+                    let entry = weights.entry(s.location.as_str()).or_default();
+                    *entry = entry.saturating_add(g.saturating_mul(s.on_hand));
+                }
+                if let Some(v) = p.unit_volume_cm3() {
+                    let entry = volumes.entry(s.location.as_str()).or_default();
+                    *entry = entry.saturating_add(v.saturating_mul(s.on_hand));
+                }
+            }
+        }
     }
     let mut tasks = vec![];
     let mut unplaced = vec![];
     for stock in sources {
+        let source_available = lot_control::availability_at(state, &stock.sku, &stock.lot, at)
+            == Availability::Available;
+        let product = state.products.iter().find(|p| p.sku == stock.sku);
+        let unit_weight = product.and_then(|p| p.weight_grams);
+        let unit_volume = product.and_then(|p| p.unit_volume_cm3());
         let mut remaining =
             (stock.on_hand - stock.reserved).min(source.map_or(i64::MAX, |(_, quantity)| quantity));
         while remaining > 0 {
             let Some((reason, to, room)) = choose(
-                &storage, &occupied, &units, capacity, request, &stock.sku, &stock.lot,
+                state,
+                &storage,
+                &occupied,
+                &units,
+                &weights,
+                &volumes,
+                capacity,
+                request,
+                &stock.sku,
+                &stock.lot,
+                unit_weight,
+                unit_volume,
+                source_available,
+                at,
             ) else {
                 unplaced.push(
                     json!({"sku":stock.sku,"lot":stock.lot,"from":stock.location,
@@ -164,6 +222,14 @@ pub(crate) fn plan_source(
                 .or_default()
                 .insert((stock.sku.clone(), stock.lot.clone()));
             *units.entry(to).or_default() += quantity;
+            if let Some(g) = unit_weight {
+                let entry = weights.entry(to).or_default();
+                *entry = entry.saturating_add(g.saturating_mul(quantity));
+            }
+            if let Some(v) = unit_volume {
+                let entry = volumes.entry(to).or_default();
+                *entry = entry.saturating_add(v.saturating_mul(quantity));
+            }
             let command = Command::MoveStock {
                 sku: stock.sku.clone(),
                 lot: stock.lot.clone(),
@@ -171,16 +237,18 @@ pub(crate) fn plan_source(
                 to: to.to_string(),
                 quantity,
             };
-            let serial = state
-                .products
-                .iter()
-                .any(|p| p.sku == stock.sku && p.serial_controlled);
+            let serial = product.is_some_and(|p| p.serial_controlled);
+            let bin = storage.iter().find(|l| l.code == to);
+            let phys_limited = bin.is_some_and(|b| {
+                (b.max_weight_grams.is_some() && unit_weight.is_some())
+                    || (b.max_volume_cm3.is_some() && unit_volume.is_some())
+            });
             tasks.push(json!({
                 "command": command,
                 "resource_versions": concurrency::reviewed_versions(state, &command)?,
                 "reason": reason.as_str(),
-                "zone": storage.iter().find(|l| l.code == to).map(|l| l.zone.clone()),
-                "capacity_limited": capacity.contains_key(to),
+                "zone": bin.map(|l| l.zone.clone()),
+                "capacity_limited": capacity.contains_key(to) || phys_limited,
                 "serial_labels_required": serial,
             }));
             if tasks.len() > MAX_TASKS {
@@ -203,15 +271,24 @@ pub(crate) fn plan_source(
 
 /// The best eligible bin for one SKU and lot, with how many more units it
 /// can take. Bins at capacity, or that would exceed their distinct-SKU
-/// limit, are skipped.
+/// limit, are skipped. Unavailable (quarantined/expired) lots are never mixed
+/// with available stock in the same bin unless consolidating the exact lot.
+#[allow(clippy::too_many_arguments)]
 fn choose<'a>(
+    state: &State,
     storage: &[&'a domain::Location],
     occupied: &BTreeMap<&str, BTreeSet<(String, String)>>,
     units: &BTreeMap<&str, i64>,
+    weights: &BTreeMap<&str, i64>,
+    volumes: &BTreeMap<&str, i64>,
     capacity: &BTreeMap<String, Capacity>,
     request: &PlanRequest,
     sku: &str,
     lot: &str,
+    unit_weight: Option<i64>,
+    unit_volume: Option<i64>,
+    source_available: bool,
+    at: chrono::DateTime<chrono::Utc>,
 ) -> Option<(Reason, &'a str, i64)> {
     let sku_zones: BTreeSet<&str> = storage
         .iter()
@@ -223,16 +300,35 @@ fn choose<'a>(
         .map(|l| l.zone.as_str())
         .collect();
     let allow_mixed = request.allow_mixed.unwrap_or(true);
-    let mut best: Option<(Reason, usize, crate::batch_pick::NaturalKey, &str, i64)> = None;
+    type Candidate<'a> = (
+        Reason,
+        usize,
+        (i64, crate::batch_pick::NaturalKey),
+        &'a str,
+        i64,
+    );
+    let mut best: Option<Candidate<'_>> = None;
     for bin in storage {
         let items = occupied.get(bin.code.as_str());
         let skus: BTreeSet<&str> = items
             .map(|i| i.iter().map(|(s, _)| s.as_str()).collect())
             .unwrap_or_default();
         let limit = capacity.get(&bin.code);
-        let room = limit.map_or(i64::MAX, |c| {
+        let mut room = limit.map_or(i64::MAX, |c| {
             c.max_units - units.get(bin.code.as_str()).copied().unwrap_or(0)
         });
+        if let (Some(max_w), Some(w)) = (bin.max_weight_grams, unit_weight) {
+            if w > 0 {
+                let used = weights.get(bin.code.as_str()).copied().unwrap_or(0);
+                room = room.min((max_w - used).max(0) / w);
+            }
+        }
+        if let (Some(max_v), Some(v)) = (bin.max_volume_cm3, unit_volume) {
+            if v > 0 {
+                let used = volumes.get(bin.code.as_str()).copied().unwrap_or(0);
+                room = room.min((max_v - used).max(0) / v);
+            }
+        }
         let new_sku = !skus.contains(sku);
         if room <= 0
             || limit
@@ -241,8 +337,20 @@ fn choose<'a>(
         {
             continue;
         }
+        let same_lot = items.is_some_and(|i| i.contains(&(sku.to_string(), lot.to_string())));
+        if !same_lot {
+            if let Some(items) = items {
+                let eligibility_mismatch = items.iter().any(|(s, l)| {
+                    (lot_control::availability_at(state, s, l, at) == Availability::Available)
+                        != source_available
+                });
+                if eligibility_mismatch {
+                    continue;
+                }
+            }
+        }
         let reason = match items {
-            Some(items) if items.contains(&(sku.to_string(), lot.to_string())) => Reason::SameLot,
+            Some(_) if same_lot => Reason::SameLot,
             Some(_) if !new_sku => Reason::SameSku,
             Some(items) if !items.is_empty() => {
                 if !allow_mixed {
@@ -265,7 +373,7 @@ fn choose<'a>(
         let key = (
             reason,
             mixed,
-            crate::batch_pick::natural_key(&bin.code),
+            crate::batch_pick::walk_key(state, &bin.code),
             bin.code.as_str(),
             room,
         );
@@ -294,7 +402,12 @@ pub async fn endpoint(
     })?;
     let capacity =
         master_data::load_capacity(&app.store.pool, &identity.tenant, &warehouse).await?;
+    let at: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(&app.store.pool)
+        .await?;
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
+        .ok_or_else(|| Error::new(503, "Database clock is out of range"))?;
     Ok(Json(
-        plan(&state, &input, &capacity).map_err(|e| Error::new(422, e))?,
+        plan_at(&state, &input, &capacity, at).map_err(|e| Error::new(422, e))?,
     ))
 }

@@ -12,7 +12,11 @@ use axum::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -39,8 +43,73 @@ impl IntoResponse for Error {
             .into_response()
     }
 }
+type HashedCredentials = Arc<Vec<([u8; 32], Identity)>>;
+
+fn hash_credentials(credentials: &[(String, Identity)]) -> HashedCredentials {
+    Arc::new(
+        credentials
+            .iter()
+            .map(|(key, identity)| (Sha256::digest(key.as_bytes()).into(), identity.clone()))
+            .collect(),
+    )
+}
+
+struct RateLimiter {
+    rps: f64,
+    burst: f64,
+    buckets: Mutex<HashMap<(String, String), (f64, Instant)>>,
+}
+impl RateLimiter {
+    fn from_env() -> Self {
+        let rps = std::env::var("WMS_RATE_LIMIT_RPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 10_000.0)
+            .unwrap_or(100.0);
+        Self {
+            rps,
+            burst: (rps * 2.0).max(10.0),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+    fn allow(&self, tenant: &str, actor: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() >= 4096 {
+            map.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(60));
+        }
+        let key = (tenant.to_string(), actor.to_string());
+        let entry = map.entry(key).or_insert((self.burst, now));
+        let elapsed = now.duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * self.rps).min(self.burst);
+        entry.1 = now;
+        if entry.0 >= 1.0 {
+            entry.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+fn is_rate_limited_path(path: &str) -> bool {
+    path == "/mcp"
+        || path.ends_with("/reconciliation")
+        || path.ends_with("/scans/parse")
+        || path.ends_with("/labels")
+        || path.ends_with("/putaway/plan")
+        || path.ends_with("/picking/batch-plan")
+        || path.ends_with("/counts/plan")
+        || path.ends_with("/replenishment/plan")
+}
 async fn authenticate(
-    State((app, workos)): State<(App, Option<crate::auth::WorkOs>)>,
+    State((credentials, workos, limiter)): State<(
+        HashedCredentials,
+        Option<crate::auth::WorkOs>,
+        Arc<RateLimiter>,
+    )>,
     headers: HeaderMap,
     mut request: HttpRequest,
     next: Next,
@@ -50,12 +119,15 @@ async fn authenticate(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default();
-    let digest = Sha256::digest(token.as_bytes());
-    let identity = app
-        .credentials
-        .iter()
-        .find(|(key, _)| bool::from(Sha256::digest(key.as_bytes()).ct_eq(&digest)))
-        .map(|(_, i)| i.clone());
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    // Evaluate every pre-hashed key without short-circuiting so response timing
+    // does not leak which position in the credential list matched.
+    let mut identity = None;
+    for (key_digest, candidate) in credentials.iter() {
+        if bool::from(key_digest.ct_eq(&digest)) {
+            identity = Some(candidate.clone());
+        }
+    }
     let identity = match (identity, workos) {
         (Some(identity), _) => Some(identity),
         (None, Some(auth)) if !token.is_empty() => {
@@ -73,6 +145,30 @@ async fn authenticate(
     let Some(identity) = identity else {
         return Error::new(401, "A valid warehouse API credential is required").into_response();
     };
+    if identity.role == "metrics"
+        && !matches!(
+            request.uri().path(),
+            "/v1/operations/metrics" | "/v1/operations/runtime"
+        )
+    {
+        return Error::new(
+            403,
+            "Metrics credentials can only access operations metrics",
+        )
+        .into_response();
+    }
+    if is_rate_limited_path(request.uri().path())
+        && !limiter.allow(&identity.tenant, &identity.actor)
+    {
+        let mut resp = Error::new(
+            429,
+            "Rate limit exceeded for expensive operation; retry shortly",
+        )
+        .into_response();
+        resp.headers_mut()
+            .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+        return resp;
+    }
     request.extensions_mut().insert(identity);
     let mut response = next.run(request).await;
     response.headers_mut().insert(
@@ -80,6 +176,17 @@ async fn authenticate(
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+fn http_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let secs = std::env::var("WMS_HTTP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(5, 300))
+            .unwrap_or(30);
+        Duration::from_secs(secs)
+    })
 }
 async fn response_policy(
     State(auth_origin): State<Option<String>>,
@@ -97,7 +204,14 @@ async fn response_policy(
         || path == "/v1"
         || path.starts_with("/v1/")
         || ["/", "/login", "/ready", "/health", "/auth/config"].contains(&path);
-    let mut response = next.run(request).await;
+    let mut response = match tokio::time::timeout(http_timeout(), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            crate::operations::record_http_timeout();
+            Error::new(504, "Request timed out; retry with the same request ID").into_response()
+        }
+    };
+    crate::operations::record_http(response.status().as_u16());
     let headers = response.headers_mut();
     headers.insert("x-request-id", request_id);
     for (name, value) in [
@@ -176,12 +290,69 @@ async fn state(
 ) -> Result<Json<crate::domain::OperationalSnapshot>, Error> {
     Ok(Json(app.store.snapshot(&i.tenant, &w).await?))
 }
-async fn reconcile(
+async fn summary(
     State(app): State<App>,
     Extension(i): Extension<Identity>,
     Path(w): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    Ok(Json(app.store.reconciliation(&i.tenant, &w).await?))
+    Ok(Json(app.store.summary(&i.tenant, &w).await?))
+}
+async fn page_stocks(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(q): Query<crate::persistence::queries::StockPageQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.store.page_stocks(&i.tenant, &w, &q).await?))
+}
+async fn page_products(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(q): Query<crate::persistence::queries::ProductPageQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.store.page_products(&i.tenant, &w, &q).await?))
+}
+async fn page_locations(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(q): Query<crate::persistence::queries::LocationPageQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.store.page_locations(&i.tenant, &w, &q).await?))
+}
+async fn page_orders(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(q): Query<crate::persistence::queries::OrderPageQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.store.page_orders(&i.tenant, &w, &q).await?))
+}
+async fn page_receipts(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(q): Query<crate::persistence::queries::ReceiptPageQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(app.store.page_receipts(&i.tenant, &w, &q).await?))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileQuery {
+    only_failures: Option<bool>,
+}
+async fn reconcile(
+    State(app): State<App>,
+    Extension(i): Extension<Identity>,
+    Path(w): Path<String>,
+    Query(query): Query<ReconcileQuery>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(
+        app.store
+            .reconciliation_filtered(&i.tenant, &w, query.only_failures.unwrap_or(false))
+            .await?,
+    ))
 }
 #[derive(serde::Deserialize)]
 struct HistoryQuery {
@@ -281,6 +452,14 @@ pub fn router_with_auth_and_mcp(
 ) -> Router {
     router_complete(app, workos, mcp_config, crate::console::Assets::from_env())
 }
+pub fn router_with_auth_mcp_and_console(
+    app: App,
+    workos: Option<crate::auth::WorkOs>,
+    mcp_config: crate::mcp::Config,
+    assets: crate::console::Assets,
+) -> Router {
+    router_complete(app, workos, mcp_config, assets)
+}
 pub fn router_with_console_assets(app: App, assets: crate::console::Assets) -> Router {
     router_complete(app, None, crate::mcp::Config::default(), assets)
 }
@@ -295,10 +474,12 @@ fn router_complete(
         .map(|w| w.config.public())
         .unwrap_or(json!({"provider":"api_key"}));
     let auth_origin = workos.as_ref().map(|w| w.config.api_origin.clone());
+    let hashed = hash_credentials(&app.credentials);
+    let limiter = Arc::new(RateLimiter::from_env());
     let protected = business_routes_with_console(assets)
         .merge(crate::mcp::router(app.clone(), mcp_config))
         .route_layer(middleware::from_fn_with_state(
-            (app.clone(), workos),
+            (hashed, workos, limiter),
             authenticate,
         ));
     Router::new()
@@ -376,6 +557,12 @@ fn business_routes_with_console(assets: crate::console::Assets) -> Router<App> {
             get(crate::transfers::losses),
         )
         .route("/v1/warehouses/{warehouse}", get(state))
+        .route("/v1/warehouses/{warehouse}/summary", get(summary))
+        .route("/v1/warehouses/{warehouse}/stocks", get(page_stocks))
+        .route("/v1/warehouses/{warehouse}/products", get(page_products))
+        .route("/v1/warehouses/{warehouse}/locations", get(page_locations))
+        .route("/v1/warehouses/{warehouse}/orders", get(page_orders))
+        .route("/v1/warehouses/{warehouse}/receipts", get(page_receipts))
         .route("/v1/warehouses/{warehouse}/reconciliation", get(reconcile))
         .route(
             "/v1/warehouses/{warehouse}/reconciliation/runs",
@@ -384,6 +571,50 @@ fn business_routes_with_console(assets: crate::console::Assets) -> Router<App> {
         .route(
             "/v1/warehouses/{warehouse}/reconciliation/runs/{id}",
             get(crate::reconciliation_runs::show),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/work-batches",
+            get(crate::work_queues::list_batches).post(crate::work_queues::create_batch),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks",
+            get(crate::work_queues::list_tasks),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks/claim-next",
+            post(crate::work_queues::claim_next),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks/{id}/claim",
+            post(crate::work_queues::claim_task),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks/{id}/release",
+            post(crate::work_queues::release_task),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks/{id}/complete",
+            post(crate::work_queues::complete_task),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/wave-tasks/{id}/cancel",
+            post(crate::work_queues::cancel_task),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/counts/observations",
+            get(crate::count_reviews::list).post(crate::count_reviews::submit),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/counts/observations/{id}/approve",
+            post(crate::count_reviews::approve),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/counts/observations/{id}/reject",
+            post(crate::count_reviews::reject),
+        )
+        .route(
+            "/v1/warehouses/{warehouse}/receipts/{id}/dispositions",
+            get(crate::return_qc::list).post(crate::return_qc::record),
         )
         .route("/v1/warehouses/{warehouse}/history/{kind}", get(history))
         .route("/v1/warehouses/{warehouse}/orders/{id}", get(order_detail))

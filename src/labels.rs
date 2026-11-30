@@ -58,15 +58,17 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Code 128 carries printable ASCII only. Reject anything else so the
-/// printed barcode always scans back to the exact stored value.
+/// Code 128 carries printable ASCII only, up to 63 characters so every barcode
+/// fits inside a 4-inch (812-dot) 203 dpi label without clipping. Reject
+/// anything else so the printed barcode always scans back to the exact stored
+/// value. In ZPL `^BC`, `>` is the invocation prefix and must be encoded `>0`.
 pub fn barcode_value(value: &str, what: &str) -> Result<String, String> {
-    if value.is_empty() || value.len() > 80 || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    if value.is_empty() || value.len() > 63 || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return Err(format!(
-            "{what} cannot be printed as a Code 128 barcode: it must be 1–80 printable ASCII characters"
+            "{what} cannot be printed as a Code 128 barcode: it must be 1–63 printable ASCII characters"
         ));
     }
-    Ok(escape(value))
+    Ok(escape(value).replace('>', ">0"))
 }
 
 fn text(x: i64, y: i64, height: i64, width: i64, lines: i64, value: &str) -> String {
@@ -77,8 +79,13 @@ fn text(x: i64, y: i64, height: i64, width: i64, lines: i64, value: &str) -> Str
 }
 
 fn barcode(x: i64, y: i64, height: i64, value: &str, what: &str) -> Result<String, String> {
+    // At 203 dpi on a 4" (812-dot) label starting at x=30 (752 dots usable):
+    // Code 128 Subset B uses 11*len + 55 modules (including quiet zones).
+    // ^BY2 fits up to 28 chars (726 dots); ^BY1 fits up to 63 chars (748 dots),
+    // keeping 36-char UUID package IDs cleanly inside the label width.
+    let module_width = if value.len() > 28 { 1 } else { 2 };
     Ok(format!(
-        "^FO{x},{y}^BY2^BCN,{height},Y,N,N^FH_^FD{}^FS",
+        "^FO{x},{y}^BY{module_width}^BCN,{height},Y,N,N^FH_^FD{}^FS",
         barcode_value(value, what)?
     ))
 }
@@ -209,14 +216,19 @@ pub fn serial(sku: &str, serial: &str, lot: &str, status: &str) -> Result<String
 
 async fn package_label(
     app: &App,
-    state: &State,
     tenant: &str,
     warehouse: &str,
     id: &str,
 ) -> Result<PackageLabel, Error> {
     let header = sqlx::query(
-        "SELECT p.order_id,p.reference,c.kind FROM wms_packages p LEFT JOIN wms_package_closures c
-         ON c.tenant=p.tenant AND c.warehouse_id=p.warehouse_id AND c.package_id=p.id
+        "SELECT p.order_id,p.reference,c.kind,o.reference AS order_reference,
+                COALESCE(o.data->>'customer','') AS customer,
+                COALESCE(o.data->>'destination','') AS destination
+         FROM wms_packages p
+         LEFT JOIN wms_package_closures c
+          ON c.tenant=p.tenant AND c.warehouse_id=p.warehouse_id AND c.package_id=p.id
+         LEFT JOIN wms_orders o
+          ON o.tenant=p.tenant AND o.warehouse_id=p.warehouse_id AND o.id=p.order_id
          WHERE p.tenant=$1 AND p.warehouse_id=$2 AND p.id=$3",
     )
     .bind(tenant)
@@ -238,13 +250,14 @@ async fn package_label(
     .into_iter()
     .map(|r| (r.get("sku"), r.get("lot"), r.get("quantity")))
     .collect();
-    let order = state.orders.iter().find(|o| o.id == order_id);
     Ok(PackageLabel {
         id: id.to_string(),
         reference: header.get("reference"),
-        order_reference: order.map_or(order_id.clone(), |o| o.reference.clone()),
-        customer: order.map_or_else(String::new, |o| o.customer.clone()),
-        destination: order.map_or_else(String::new, |o| o.destination.clone()),
+        order_reference: header
+            .get::<Option<String>, _>("order_reference")
+            .unwrap_or(order_id),
+        customer: header.get("customer"),
+        destination: header.get("destination"),
         lines,
         closure: header
             .get::<Option<String>, _>("kind")
@@ -264,18 +277,48 @@ pub async fn endpoint(
     if input.labels.is_empty() || input.labels.len() > MAX_LABELS {
         return Err(Error::new(422, format!("Request 1–{MAX_LABELS} labels")));
     }
-    let state = app.store.state(&identity.tenant, &warehouse).await?;
+    let needs_state = input.labels.iter().any(|r| {
+        matches!(
+            r,
+            LabelRequest::Location { .. } | LabelRequest::Product { .. }
+        )
+    });
+    let (state, version) = if needs_state {
+        let s = app.store.state(&identity.tenant, &warehouse).await?;
+        let v = s.version;
+        (Some(s), v)
+    } else {
+        let v: i64 = sqlx::query_scalar(
+            "SELECT version FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2",
+        )
+        .bind(&identity.tenant)
+        .bind(&warehouse)
+        .fetch_optional(&app.store.pool)
+        .await?
+        .ok_or_else(|| Error::new(404, "Warehouse not found"))?;
+        (None, v)
+    };
     let mut zpl = String::new();
     for request in &input.labels {
         let label = match request {
-            LabelRequest::Location { code } => location(&state, code),
-            LabelRequest::Product { sku } => product(&state, sku),
+            LabelRequest::Location { code } => {
+                location(state.as_ref().expect("state loaded for location"), code)
+            }
+            LabelRequest::Product { sku } => {
+                product(state.as_ref().expect("state loaded for product"), sku)
+            }
             LabelRequest::Package { id } => {
-                let label = package_label(&app, &state, &identity.tenant, &warehouse, id).await?;
+                let label = package_label(&app, &identity.tenant, &warehouse, id).await?;
                 package(&label)
             }
             LabelRequest::CarrierLabel { package_id } => {
-                let label = crate::carrier_labels::active_zpl(&app, &identity.tenant, &warehouse, package_id).await?;
+                let label = crate::carrier_labels::active_zpl(
+                    &app,
+                    &identity.tenant,
+                    &warehouse,
+                    package_id,
+                )
+                .await?;
                 zpl.push_str(&label);
                 if !label.ends_with('\n') {
                     zpl.push('\n');
@@ -283,6 +326,17 @@ pub async fn endpoint(
                 continue;
             }
             LabelRequest::Serial { sku, serial: label } => {
+                let in_warehouse: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM wms_products WHERE tenant=$1 AND warehouse_id=$2 AND sku=$3)",
+                )
+                .bind(&identity.tenant)
+                .bind(&warehouse)
+                .bind(sku)
+                .fetch_one(&app.store.pool)
+                .await?;
+                if !in_warehouse {
+                    return Err(Error::new(404, format!("Product {sku} not found")));
+                }
                 let unit = sqlx::query(
                     "SELECT lot,place->>'status' AS status FROM wms_serial_units WHERE tenant=$1 AND sku=$2 AND serial=$3",
                 )
@@ -292,7 +346,12 @@ pub async fn endpoint(
                 .fetch_optional(&app.store.pool)
                 .await?
                 .ok_or_else(|| Error::new(404, format!("Serial {label} of {sku} not found")))?;
-                serial(sku, label, &unit.get::<String, _>("lot"), &unit.get::<String, _>("status"))
+                serial(
+                    sku,
+                    label,
+                    &unit.get::<String, _>("lot"),
+                    &unit.get::<String, _>("status"),
+                )
             }
         }
         .map_err(|e| {
@@ -307,8 +366,8 @@ pub async fn endpoint(
     Ok(Json(json!({
         "format": "zpl",
         "dpi": DPI,
-        "warehouse_id": state.warehouse.id,
-        "version": state.version,
+        "warehouse_id": warehouse,
+        "version": version,
         "count": input.labels.len(),
         "zpl": zpl,
     })))
@@ -332,10 +391,31 @@ mod tests {
             barcode_value("Unit^1", "Serial").expect("escaped serial"),
             "Unit_5E1"
         );
+        assert_eq!(
+            barcode_value("A>B", "Serial").expect("escaped Code 128 invocation"),
+            "A>0B"
+        );
         assert!(barcode_value("", "Bin").is_err());
         assert!(barcode_value("Größe", "SKU").is_err());
         assert!(barcode_value("tab\there", "Serial").is_err());
+        assert!(barcode_value(&"x".repeat(64), "Serial").is_err());
         assert!(barcode_value(&"x".repeat(81), "Serial").is_err());
+    }
+
+    #[test]
+    fn uuid_package_barcodes_use_narrow_module_width_to_fit_four_inch_labels() {
+        let uuid = "12345678-1234-4123-8123-123456789abc";
+        let label = PackageLabel {
+            id: uuid.into(),
+            reference: "Carton 1".into(),
+            order_reference: "SO-1".into(),
+            customer: "Synthetic".into(),
+            destination: "1 Synthetic Way".into(),
+            lines: vec![("SKU-1".into(), "LOT".into(), 1)],
+            closure: None,
+        };
+        let zpl = package(&label).expect("uuid package label");
+        assert!(zpl.contains("^BY1^BCN,180,Y,N,N^FH_^FD12345678-1234-4123-8123-123456789abc^FS"));
     }
 
     #[test]

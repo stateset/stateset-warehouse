@@ -2383,3 +2383,247 @@ test("ledger reports a failed background run", async ({ page }) => {
     page.getByText("Abandoned: the run did not finish before its deadline"),
   ).toBeVisible();
 });
+
+test("product and location master editors commit dimensions, shelf life, pick sequence and limits through the real domain", async ({
+  page,
+}) => {
+  const state = await setup(page);
+  const sku = state().products[0].sku;
+  const storageBin = state().locations.find((l: any) => l.kind === "storage").code;
+
+  await navigateTo(page, "Inventory");
+  const prodPanel = page.locator("details.workflow-panel").filter({
+    has: page.locator("summary", { hasText: "Edit product master & dimensions" }),
+  });
+  await prodPanel.locator("summary").click();
+  await prodPanel.getByLabel("Edit product SKU", { exact: true }).selectOption(sku);
+  await prodPanel.getByLabel("Unit weight grams", { exact: true }).fill("450");
+  await prodPanel.getByLabel("Length mm", { exact: true }).fill("120");
+  await prodPanel.getByLabel("Width mm", { exact: true }).fill("80");
+  await prodPanel.getByLabel("Height mm", { exact: true }).fill("50");
+  await prodPanel.getByLabel("Minimum shelf-life days", { exact: true }).fill("30");
+  await prodPanel.getByRole("button", { name: "Save product", exact: true }).click();
+  await expect(prodPanel.getByRole("status")).toContainText(`Updated product master for ${sku}`);
+  const updatedProduct = state().products.find((p: any) => p.sku === sku);
+  expect(updatedProduct.weight_grams).toBe(450);
+  expect(updatedProduct.min_shelf_life_days).toBe(30);
+  expect(domain({ state: state() }).ok).toBe(true);
+
+  await navigateTo(page, "Locations");
+  const locPanel = page.locator("details.workflow-panel").filter({
+    has: page.locator("summary", {
+      hasText: "Edit location pick sequence & physical limits",
+    }),
+  });
+  await locPanel.locator("summary").click();
+  await locPanel.getByLabel("Edit location code", { exact: true }).selectOption(storageBin);
+  await locPanel.getByLabel("Pick sequence", { exact: true }).fill("7");
+  await locPanel.getByLabel("Max weight grams", { exact: true }).fill("50000");
+  await locPanel.getByLabel("Max volume cm3", { exact: true }).fill("80000");
+  await locPanel.getByRole("button", { name: "Save location", exact: true }).click();
+  await expect(locPanel.getByRole("status")).toContainText(`Updated location ${storageBin}`);
+  const updatedLoc = state().locations.find((l: any) => l.code === storageBin);
+  expect(updatedLoc.pick_sequence).toBe(7);
+  expect(updatedLoc.max_weight_grams).toBe(50000);
+  expect(updatedLoc.max_volume_cm3).toBe(80000);
+  expect(domain({ state: state() }).ok).toBe(true);
+});
+
+test("floor work queue, blind count reviews, and return QC panels drive their HTTP contracts", async ({
+  page,
+}) => {
+  const state = await setup(page, false, 0, true, undefined, (s) => {
+    const shipped = s.orders.find((o: any) => o.status === "shipped");
+    const line = shipped.lines[0];
+    const lot = shipped.allocations.find((a: any) => a.line_id === line.id)?.lot ?? "LOT-01";
+    s.receipts.push({
+      id: "ret-qc-1",
+      reference: "RMA-QC-1",
+      supplier: "Customer return",
+      status: "received",
+      lines: [{ id: "rl-1", sku: line.sku, lot, quantity: 2, received: 2 }],
+      created_at: new Date().toISOString(),
+      return_source: { order_id: shipped.id, reason: "QC test", line_ids: { "rl-1": line.id } },
+    });
+    return s;
+  });
+
+  const tasks: any[] = [];
+  const batches: any[] = [];
+  const observations: any[] = [];
+  const dispositions: any[] = [];
+  const sku = state().products[0].sku;
+  const bin = state().locations.find((l: any) => l.kind === "storage").code;
+
+  await page.route("https://warehouse.test/v1/warehouses/*/putaway/plan", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        warehouse_id: state().warehouse.id,
+        version: state().version,
+        tasks: [
+          {
+            reason: "empty_bin",
+            zone: "Apparel",
+            command: { type: "move_stock", sku, lot: "LOT-Q", from: "RECV-01", to: bin, quantity: 1 },
+          },
+        ],
+        unplaced: [],
+      }),
+    }),
+  );
+  await page.route("https://warehouse.test/v1/warehouses/*/work-batches", async (route) => {
+    if (route.request().method() === "POST") {
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      const batchId = "batch-1";
+      batches.push({
+        id: batchId,
+        kind: body.kind,
+        label: body.label,
+        pack_station: body.pack_station,
+        priority: body.priority,
+        status: "open",
+        counts: { total: body.tasks.length, open: body.tasks.length, claimed: 0, completed: 0, cancelled: 0 },
+      });
+      body.tasks.forEach((t: any, i: number) =>
+        tasks.push({
+          id: `task-${i + 1}`,
+          batch_id: batchId,
+          kind: t.kind,
+          sequence: i,
+          priority: body.priority ?? 10,
+          zone: t.zone ?? null,
+          pack_station: body.pack_station ?? null,
+          sku: t.sku,
+          lot: t.lot,
+          from_location: t.from_location,
+          to_location: t.to_location,
+          quantity: t.quantity,
+          payload: t.payload,
+          status: "open",
+          assigned_to: null,
+          lease_until: null,
+          lease_expired: false,
+        }),
+      );
+      return route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ batch_id: batchId, label: body.label, task_count: body.tasks.length }),
+      });
+    }
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ batches }),
+    });
+  });
+  await page.route("https://warehouse.test/v1/warehouses/*/wave-tasks**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/claim-next")) {
+      const open = tasks.find((t) => t.status === "open");
+      if (!open) {
+        return route.fulfill({
+          contentType: "application/json",
+          body: JSON.stringify({ claimed: false, task: null }),
+        });
+      }
+      open.status = "claimed";
+      open.assigned_to = "operator:demo";
+      return route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ claimed: true, task: open }),
+      });
+    }
+    if (url.pathname.endsWith("/release")) {
+      const t = tasks[0];
+      t.status = "open";
+      t.assigned_to = null;
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(t) });
+    }
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ tasks }) });
+  });
+  await page.route("https://warehouse.test/v1/warehouses/*/counts/observations**", (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === "POST" && url.pathname.endsWith("/approve")) {
+      observations[0].status = "approved";
+      return route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ observation: observations[0] }),
+      });
+    }
+    if (route.request().method() === "POST") {
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      const obs = {
+        id: "obs-1",
+        ...body,
+        variance_detected: true,
+        expected_on_hand: 10,
+        variance: body.counted - 10,
+        observed_by: "operator:demo",
+        observed_at: new Date().toISOString(),
+        status: "pending_approval",
+        reviewed_by: null,
+        review_reason: null,
+      };
+      observations.push(obs);
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(obs) });
+    }
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ observations }),
+    });
+  });
+  await page.route("https://warehouse.test/v1/warehouses/*/receipts/ret-qc-1/dispositions", (route) => {
+    if (route.request().method() === "POST") {
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      const rec = { id: "disp-1", ...body, decided_by: "operator:demo", decided_at: new Date().toISOString() };
+      dispositions.push(rec);
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(rec) });
+    }
+    const disposed = dispositions.reduce((n, d) => n + d.quantity, 0);
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        lines: [{ line_id: "rl-1", sku, lot: "LOT-01", authorized: 2, received: 2, disposed, remaining_for_qc: 2 - disposed }],
+        dispositions,
+      }),
+    });
+  });
+
+  // 1. Floor work queue: create batch -> claim next -> release.
+  await navigateTo(page, "Inventory");
+  const wq = page.locator("details.workflow-panel").filter({
+    has: page.locator("summary", { hasText: "Floor work queue" }),
+  });
+  await wq.locator("summary").click();
+  await wq.getByLabel("Wave label", { exact: true }).fill("AM Putaway");
+  await wq.getByLabel("Pack station", { exact: true }).fill("PACK-01");
+  await wq.getByRole("button", { name: "Create work batch", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText('Created work batch "AM Putaway"');
+  await wq.getByRole("button", { name: "Claim next task", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText("Claimed putaway task");
+  await wq.getByRole("button", { name: "Release", exact: true }).click();
+  await expect(wq.getByRole("status")).toContainText("Released task");
+
+  // 2. Blind count observation submission & admin approval.
+  const cr = page.locator("details.workflow-panel").filter({
+    has: page.locator("summary", { hasText: "Blind count observations & approvals" }),
+  });
+  await cr.locator("summary").click();
+  await cr.getByLabel("Blind count quantity", { exact: true }).fill("12");
+  await cr.getByRole("button", { name: "Submit blind count", exact: true }).click();
+  await expect(cr.getByRole("status")).toContainText("supervisor variance review");
+  await cr.getByRole("button", { name: "Approve & post", exact: true }).click();
+  await expect(cr.getByRole("status")).toContainText("Approved variance and posted stock count");
+
+  // 3. Return QC disposition recording.
+  await navigateTo(page, "Receiving");
+  const rqc = page.locator("details.workflow-panel").filter({
+    has: page.locator("summary", { hasText: "Return QC dispositions" }),
+  });
+  await rqc.locator("summary").click();
+  await rqc.getByRole("button", { name: "Load QC status", exact: true }).click();
+  await rqc.getByLabel("Return QC disposition", { exact: true }).selectOption("restock");
+  await rqc.getByLabel("Return QC quantity", { exact: true }).fill("1");
+  await rqc.getByRole("button", { name: "Record disposition", exact: true }).click();
+  await expect(rqc.getByRole("status")).toContainText("Recorded restock disposition for 1 unit(s)");
+});

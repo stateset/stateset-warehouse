@@ -107,6 +107,118 @@ const AIS: &[Ai] = &[
         max: 8,
         kind: Kind::Digits,
     },
+    Ai {
+        code: "240",
+        name: "additional_product_id",
+        fixed: None,
+        max: 30,
+        kind: Kind::Text,
+    },
+    Ai {
+        code: "241",
+        name: "customer_part_number",
+        fixed: None,
+        max: 30,
+        kind: Kind::Text,
+    },
+    Ai {
+        code: "3100",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3101",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3102",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3103",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3104",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3105",
+        name: "net_weight_kg",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3200",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3201",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3202",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3203",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3204",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "3205",
+        name: "net_weight_lb",
+        fixed: Some(6),
+        max: 6,
+        kind: Kind::Digits,
+    },
+    Ai {
+        code: "400",
+        name: "order_number",
+        fixed: None,
+        max: 30,
+        kind: Kind::Text,
+    },
+    Ai {
+        code: "420",
+        name: "ship_to_postal_code",
+        fixed: None,
+        max: 20,
+        kind: Kind::Text,
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -137,6 +249,7 @@ pub fn looks_like_gs1(raw: &str) -> bool {
         || raw.starts_with("]C1")
         || raw.starts_with("]d2")
         || raw.starts_with("]Q3")
+        || raw.starts_with("]e0")
 }
 
 fn strip_symbology(raw: &str) -> &str {
@@ -223,9 +336,25 @@ fn valid_text(value: &str) -> bool {
 /// or without a symbology identifier such as `]C1`) and the bracketed human
 /// readable form `(01)…(10)…`.
 pub fn parse(raw: &str, today_year: i32) -> Result<Parsed, String> {
-    let data = strip_symbology(raw.trim_end_matches(['\r', '\n']));
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let data = strip_symbology(trimmed);
+    let has_symbology = data.len() != trimmed.len();
     if data.is_empty() || data.len() > 512 {
         return Err("Scan is empty or longer than 512 characters".into());
+    }
+    if !data.is_ascii() {
+        return Err("GS1 scans must contain ASCII characters only".into());
+    }
+    // Reject bare 14-digit ITF-14/GTIN-14 barcodes without a symbology prefix
+    // or AI wrapper so e.g. `10950600013439` is not silently misparsed as AI (10) lot.
+    if !has_symbology
+        && !data.starts_with('(')
+        && !data.contains(GS)
+        && data.len() == 14
+        && data.bytes().all(|b| b.is_ascii_digit())
+        && check_digit_ok(data)
+    {
+        return Err("Scan appears to be a bare GTIN-14/ITF-14 without an application identifier; prefix with (01) or enable GS1 symbology identifiers".into());
     }
     let pairs = if data.starts_with('(') {
         bracketed(data)?
@@ -279,6 +408,23 @@ pub fn parse(raw: &str, today_year: i32) -> Result<Parsed, String> {
     Ok(Parsed { elements, fields })
 }
 
+fn next_bracketed_ai(after: &str) -> Option<usize> {
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if let Some(rel_close) = after[i + 1..].find(')') {
+                let code = &after[i + 1..i + 1 + rel_close];
+                if (2..=4).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn bracketed(data: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = vec![];
     let mut rest = data;
@@ -289,7 +435,7 @@ fn bracketed(data: &str) -> Result<Vec<(String, String)>, String> {
         let close = inner.find(')').ok_or("Unclosed (AI)")?;
         let code = inner[..close].to_string();
         let after = &inner[close + 1..];
-        let end = after.find('(').unwrap_or(after.len());
+        let end = next_bracketed_ai(after).unwrap_or(after.len());
         out.push((code, after[..end].to_string()));
         rest = &after[end..];
     }
@@ -312,7 +458,7 @@ fn unbracketed(data: &str) -> Result<Vec<(String, String)>, String> {
         let body = &rest[ai.code.len()..];
         let (value, next) = match ai.fixed {
             Some(n) => {
-                if body.len() < n {
+                if body.len() < n || !body.is_char_boundary(n) {
                     return Err(format!("({}) {} is truncated", ai.code, ai.name));
                 }
                 let next = body[n..].strip_prefix(GS).unwrap_or(&body[n..]);
@@ -384,9 +530,33 @@ mod tests {
     #[test]
     fn recognizes_gs1_scans_but_not_plain_codes() {
         assert!(looks_like_gs1("]C10109506000134352"));
+        assert!(looks_like_gs1("]e00109506000134352"));
         assert!(looks_like_gs1("(01)09506000134352"));
         assert!(looks_like_gs1("010950600013435210A\u{1d}21B"));
         assert!(!looks_like_gs1("A-01-01"));
         assert!(!looks_like_gs1("SKU-123"));
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_and_bare_itf14_without_panicking_and_preserves_parens() {
+        assert!(parse("01€€€€€", 2026).is_err());
+        assert!(check_digit_ok("10950600013436"));
+        assert!(
+            parse("10950600013436", 2026).is_err(),
+            "bare ITF-14 starting with 10"
+        );
+        let parsed = parse("(10)LOT(A)(21)SN(1)", 2026).expect("parentheses inside CSET-82 values");
+        assert_eq!(parsed.fields["lot"], "LOT(A)");
+        assert_eq!(parsed.fields["serial"], "SN(1)");
+        let carton = parse(
+            "]C101095060001343523102001250400PO-9921\u{1d}42097201\u{1d}240SUP-42",
+            2026,
+        )
+        .expect("supplier logistics carton scan");
+        assert_eq!(carton.fields["gtin"], "09506000134352");
+        assert_eq!(carton.fields["net_weight_kg"], "001250");
+        assert_eq!(carton.fields["order_number"], "PO-9921");
+        assert_eq!(carton.fields["ship_to_postal_code"], "97201");
+        assert_eq!(carton.fields["additional_product_id"], "SUP-42");
     }
 }

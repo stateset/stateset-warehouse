@@ -39,6 +39,9 @@ pub struct PlanRequest {
     /// Hide expected quantities so counts are not biased (default true).
     #[serde(default = "default_blind")]
     pub blind: bool,
+    /// Optional zone filter for non-staging bins.
+    #[serde(default)]
+    pub zone: Option<String>,
 }
 fn default_intervals() -> [i64; 3] {
     [7, 30, 90]
@@ -63,6 +66,7 @@ impl Default for PlanRequest {
             lookback_days: default_lookback(),
             limit: default_limit(),
             blind: default_blind(),
+            zone: None,
         }
     }
 }
@@ -131,6 +135,15 @@ pub fn plan(state: &State, request: &PlanRequest, inputs: &Inputs) -> domain::Re
     if !(1..=MAX_TASKS).contains(&request.limit) {
         return Err(format!("limit must be 1–{MAX_TASKS}"));
     }
+    if let Some(zone) = &request.zone {
+        if !state
+            .locations
+            .iter()
+            .any(|l| l.kind != "staging" && l.zone == *zone)
+        {
+            return Err(format!("No countable bins in zone {zone}"));
+        }
+    }
     let skus: Vec<String> = state.products.iter().map(|p| p.sku.clone()).collect();
     let classes = classify(&skus, &inputs.picked, request.cumulative_shares);
     let countable: Vec<_> = state
@@ -138,10 +151,11 @@ pub fn plan(state: &State, request: &PlanRequest, inputs: &Inputs) -> domain::Re
         .iter()
         .filter(|s| {
             s.on_hand > 0
-                && state
-                    .locations
-                    .iter()
-                    .any(|l| l.code == s.location && l.kind != "staging")
+                && state.locations.iter().any(|l| {
+                    l.code == s.location
+                        && l.kind != "staging"
+                        && request.zone.as_ref().is_none_or(|z| l.zone == *z)
+                })
         })
         .collect();
     let mut due = vec![];
@@ -166,12 +180,19 @@ pub fn plan(state: &State, request: &PlanRequest, inputs: &Inputs) -> domain::Re
             .products
             .iter()
             .any(|p| p.sku == s.sku && p.serial_controlled);
+        let zone = state
+            .locations
+            .iter()
+            .find(|l| l.code == s.location)
+            .map(|l| l.zone.clone())
+            .unwrap_or_default();
         let mut task = json!({
             "class": class.to_string(),
             "interval_days": interval,
             "sku": s.sku,
             "lot": s.lot,
             "location": s.location,
+            "zone": zone,
             "last_counted_at": last.map(|t| t.to_rfc3339()),
             "overdue_days": if overdue_days == i64::MAX { Value::Null } else { json!(overdue_days) },
             "reserved_minimum": s.reserved,
@@ -182,12 +203,20 @@ pub fn plan(state: &State, request: &PlanRequest, inputs: &Inputs) -> domain::Re
         if !request.blind {
             task["expected_on_hand"] = json!(s.on_hand);
         }
-        due.push((last.is_some(), -overdue_days.min(i64::MAX - 1), class, task));
+        due.push((
+            last.is_some(),
+            -overdue_days.min(i64::MAX - 1),
+            class,
+            zone,
+            crate::batch_pick::walk_key(state, &s.location),
+            s.location.clone(),
+            task,
+        ));
     }
-    // Never-counted first, then most overdue, then by class.
-    due.sort_by(|x, y| (x.0, x.1, x.2).cmp(&(y.0, y.1, y.2)));
+    // Never-counted first, then most overdue, then by class and walk order.
+    due.sort_by(|x, y| (x.0, x.1, x.2, &x.3, &x.4, &x.5).cmp(&(y.0, y.1, y.2, &y.3, &y.4, &y.5)));
     let total_due = due.len();
-    let tasks: Vec<Value> = due.into_iter().take(request.limit).map(|d| d.3).collect();
+    let tasks: Vec<Value> = due.into_iter().take(request.limit).map(|d| d.6).collect();
     let mut summary = BTreeMap::new();
     for class in classes.values() {
         *summary.entry(class.to_string()).or_insert(0) += 1;
@@ -207,20 +236,20 @@ pub fn plan(state: &State, request: &PlanRequest, inputs: &Inputs) -> domain::Re
 }
 
 async fn inputs(
-    app: &App,
+    c: &mut sqlx::PgConnection,
     tenant: &str,
     warehouse: &str,
     lookback_days: i64,
 ) -> Result<Inputs, Error> {
     let picked = sqlx::query(
-        "SELECT sku,sum(quantity)::bigint AS units FROM wms_movements
-         WHERE tenant=$1 AND warehouse_id=$2 AND kind='pick'
+        "SELECT sku,greatest(0,sum(CASE WHEN kind='pick' THEN quantity ELSE -quantity END))::bigint AS units FROM wms_movements
+         WHERE tenant=$1 AND warehouse_id=$2 AND kind IN('pick','unpick')
          AND data->>'at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' AND (data->>'at')::timestamptz > now()-make_interval(days=>$3::int) GROUP BY sku",
     )
     .bind(tenant)
     .bind(warehouse)
     .bind(lookback_days as i32)
-    .fetch_all(&app.store.pool)
+    .fetch_all(&mut *c)
     .await?
     .into_iter()
     .map(|r| (r.get("sku"), r.get("units")))
@@ -233,7 +262,7 @@ async fn inputs(
     )
     .bind(tenant)
     .bind(warehouse)
-    .fetch_all(&app.store.pool)
+    .fetch_all(&mut *c)
     .await?
     .into_iter()
     .filter_map(|r| {
@@ -243,9 +272,10 @@ async fn inputs(
         ))
     })
     .collect();
-    let now: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now()))::bigint")
-        .fetch_one(&app.store.pool)
-        .await?;
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM transaction_timestamp()))::bigint")
+            .fetch_one(&mut *c)
+            .await?;
     let now = DateTime::<Utc>::from_timestamp(now, 0)
         .ok_or_else(|| Error::new(503, "Database clock is out of range"))?;
     Ok(Inputs {
@@ -264,17 +294,24 @@ pub async fn endpoint(
     if !["operator", "admin"].contains(&identity.role.as_str()) {
         return Err(Error::new(403, "Cycle count planning requires an operator"));
     }
-    let state = app.store.state(&identity.tenant, &warehouse).await?;
+    if !(1..=365).contains(&input.lookback_days) {
+        return Err(Error::new(422, "lookback_days must be 1–365"));
+    }
+    let mut tx = app.store.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let state =
+        crate::persistence::Store::load_snapshot_state(&mut tx, &identity.tenant, &warehouse)
+            .await?;
     state.validate().map_err(|_| {
         Error::new(
             503,
             "Warehouse inventory requires reconciliation; cycle counts held",
         )
     })?;
-    if !(1..=365).contains(&input.lookback_days) {
-        return Err(Error::new(422, "lookback_days must be 1–365"));
-    }
-    let data = inputs(&app, &identity.tenant, &warehouse, input.lookback_days).await?;
+    let data = inputs(&mut tx, &identity.tenant, &warehouse, input.lookback_days).await?;
+    tx.commit().await?;
     Ok(Json(
         plan(&state, &input, &data).map_err(|e| Error::new(422, e))?,
     ))

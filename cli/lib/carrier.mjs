@@ -13,6 +13,7 @@ export function labelRequest({ carrier, service, tracking, amount, currency, url
     if (!fields[name] || fields[name].length > max) throw new Error(`${name[0].toUpperCase()}${name.slice(1)} must be 1-${max} characters`);
   }
   if (!/^[\x21-\x7e]{1,64}$/.test(fields.tracking)) throw new Error('Tracking number must be 1-64 printable ASCII characters without spaces');
+  if (!fields.amount && fields.currency) throw new Error('Leave rate currency blank when rate amount is blank');
   if (fields.amount && (!DECIMAL.test(fields.amount) || !/^[A-Z]{3}$/.test(fields.currency))) throw new Error('Rate needs an exact decimal amount (up to 8 decimals) and a three-letter currency');
   if (!/^https:\/\/\S{1,2040}$/.test(fields.url)) throw new Error('Label link must be an HTTPS URL');
   return {
@@ -40,5 +41,15 @@ export async function listLabels(client, warehouse, packageId) {
 export async function recordLabel(client, warehouse, packageId, body) {
   const response = await client.call('POST', path(client, warehouse, packageId), body);
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${safeText(response.data?.error ?? 'Carrier label not recorded')}`);
+  return response.data;
+}
+
+export async function voidLabel(client, warehouse, packageId, labelId, rawReason) {
+  const reason = String(rawReason ?? '').trim();
+  if (!reason || reason.length > 240 || /[\x00-\x1f\x7f]/.test(reason)) {
+    throw new Error('Void reason must be 1-240 characters without control characters');
+  }
+  const response = await client.call('POST', `${path(client, warehouse, packageId)}/${encodeURIComponent(labelId)}/void`, { reason });
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${safeText(response.data?.error ?? 'Carrier label not voided')}`);
   return response.data;
 }

@@ -65,12 +65,61 @@ pub struct VoidRequest {
 }
 
 fn bounded(value: &str, what: &str, max: usize) -> Result<(), Error> {
-    if value.trim().is_empty() || value.trim() != value || value.chars().count() > max {
+    if value.trim().is_empty()
+        || value.trim() != value
+        || value.chars().count() > max
+        || value.chars().any(char::is_control)
+    {
         return Err(Error::new(
             422,
-            format!("{what} must be 1–{max} characters without surrounding spaces"),
+            format!("{what} must be 1–{max} characters without surrounding spaces or control characters"),
         ));
     }
+    Ok(())
+}
+
+fn normalized_zpl(data: &str) -> Result<&str, Error> {
+    if data.contains('\0') {
+        return Err(Error::new(422, "ZPL labels cannot contain NUL bytes"));
+    }
+    let trimmed = data.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if !trimmed.starts_with("^XA") || !trimmed.ends_with("^XZ") || trimmed.len() > 65_536 {
+        return Err(Error::new(
+            422,
+            "ZPL labels must start with ^XA, end with ^XZ and be at most 64 KiB",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_url(raw: &str) -> Result<(), Error> {
+    if raw.len() > 2048
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(Error::new(
+            422,
+            "Label URLs must use HTTPS, have no whitespace or control characters, and be at most 2,048 characters",
+        ));
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        Error::new(
+            422,
+            "Label URLs must be valid HTTPS URLs of at most 2,048 characters",
+        )
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Error::new(
+            422,
+            "Label URLs must use HTTPS with a host and no embedded credentials",
+        ));
+    }
+    crate::net_guard::validate_url_host(&parsed, false).map_err(|e| Error::new(422, e))?;
     Ok(())
 }
 
@@ -109,15 +158,11 @@ pub fn validate(input: &RecordRequest) -> Result<(), Error> {
         }
     }
     match &input.label {
-        Label::Zpl { data } if !data.starts_with("^XA") || data.len() > 65_536 => Err(Error::new(
-            422,
-            "ZPL labels must start with ^XA and be at most 64 KiB",
-        )),
-        Label::Url { url } if !url.starts_with("https://") || url.len() > 2048 => Err(Error::new(
-            422,
-            "Label URLs must use HTTPS and be at most 2,048 characters",
-        )),
-        _ => Ok(()),
+        Label::Zpl { data } => {
+            normalized_zpl(data)?;
+            Ok(())
+        }
+        Label::Url { url } => validate_url(url),
     }
 }
 
@@ -208,7 +253,7 @@ pub async fn insert(
         return Err(Error::new(404, "Package not found"));
     }
     let (zpl, url) = match &input.label {
-        Label::Zpl { data } => (Some(data.as_str()), None),
+        Label::Zpl { data } => (Some(normalized_zpl(data)?), None),
         Label::Url { url } => (None, Some(url.as_str())),
     };
     let carton = input.carton.clone().unwrap_or(Carton {
@@ -261,6 +306,24 @@ pub async fn void_label(
     reason: &str,
 ) -> Result<Value, Error> {
     bounded(reason, "Void reason", 240)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2 FOR UPDATE")
+        .bind(tenant)
+        .bind(warehouse)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::new(404, "Warehouse not found"))?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wms_packages WHERE tenant=$1 AND warehouse_id=$2 AND id=$3)",
+    )
+    .bind(tenant)
+    .bind(warehouse)
+    .bind(package)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !exists {
+        return Err(Error::new(404, "Package not found"));
+    }
     let row = sqlx::query(&format!(
         "UPDATE wms_carrier_labels SET voided_by=$5,voided_at=now(),void_reason=$6
          WHERE tenant=$1 AND warehouse_id=$2 AND package_id=$3 AND id=$4 AND voided_at IS NULL RETURNING {COLUMNS}"
@@ -271,9 +334,10 @@ pub async fn void_label(
     .bind(label)
     .bind(actor)
     .bind(reason)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::new(409, "No active label with this ID on the package"))?;
+    tx.commit().await?;
     Ok(row_json(&row))
 }
 
@@ -401,6 +465,18 @@ mod tests {
         }))
         .is_ok());
         assert!(validate(&request(Label::Zpl {
+            data: "\n^XA^FDx^FS^XZ\r\n".into()
+        }))
+        .is_ok());
+        assert!(validate(&request(Label::Zpl {
+            data: "^XA^FDunclosed^FS".into()
+        }))
+        .is_err());
+        assert!(validate(&request(Label::Zpl {
+            data: "^XA\0^XZ".into()
+        }))
+        .is_err());
+        assert!(validate(&request(Label::Zpl {
             data: "garbage".into()
         }))
         .is_err());
@@ -408,6 +484,14 @@ mod tests {
             url: "https://carrier.example/l.pdf".into()
         }))
         .is_ok());
+        assert!(validate(&request(Label::Url {
+            url: "https://user:pass@carrier.example/l.pdf".into()
+        }))
+        .is_err());
+        assert!(validate(&request(Label::Url {
+            url: "https://".into()
+        }))
+        .is_err());
         assert!(validate(&request(Label::Url {
             url: "http://carrier.example/l.pdf".into()
         }))

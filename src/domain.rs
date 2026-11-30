@@ -23,6 +23,29 @@ pub struct Product {
     pub name: String,
     pub category: String,
     pub reorder_point: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_grams: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_shelf_life_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inactive: bool,
+}
+impl Product {
+    /// Ceiling volume in cubic centimeters when all three dimensions are recorded.
+    pub fn unit_volume_cm3(&self) -> Option<i64> {
+        let (l, w, h) = (self.length_mm?, self.width_mm?, self.height_mm?);
+        if l <= 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        let mm3 = (l as i128).checked_mul(w as i128)?.checked_mul(h as i128)?;
+        i64::try_from((mm3 + 999) / 1000).ok()
+    }
 }
 fn is_false(value: &bool) -> bool {
     !value
@@ -32,6 +55,14 @@ pub struct Location {
     pub code: String,
     pub zone: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_sequence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_weight_grams: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_volume_cm3: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inactive: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Stock {
@@ -368,10 +399,40 @@ pub enum Command {
         category: String,
         reorder_point: i64,
     },
+    UpdateProduct {
+        sku: String,
+        name: String,
+        category: String,
+        reorder_point: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_grams: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length_mm: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_mm: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_mm: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_shelf_life_days: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        inactive: bool,
+    },
     CreateLocation {
         code: String,
         zone: String,
         kind: String,
+    },
+    UpdateLocation {
+        code: String,
+        zone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_sequence: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_weight_grams: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_volume_cm3: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        inactive: bool,
     },
     CreateReceipt {
         reference: String,
@@ -482,7 +543,9 @@ impl Command {
             Self::CreateWarehouse { .. } => "warehouse.created",
             Self::UpdateWarehouse { .. } => "warehouse.updated",
             Self::CreateProduct { .. } => "product.created",
+            Self::UpdateProduct { .. } => "product.updated",
             Self::CreateLocation { .. } => "location.created",
+            Self::UpdateLocation { .. } => "location.updated",
             Self::CreateReceipt { .. } => "receipt.created",
             Self::CreateReturn { .. } => "return.authorized",
             Self::CancelReceipt { .. } => "receipt.cancelled",
@@ -501,33 +564,87 @@ impl Command {
             Self::ResolveException { .. } => "exception.resolved",
         }
     }
-    pub fn allowed(&self, role: &str) -> bool {
+    pub fn command_type(&self) -> &'static str {
+        match self {
+            Self::CreateWarehouse { .. } => "create_warehouse",
+            Self::UpdateWarehouse { .. } => "update_warehouse",
+            Self::CreateProduct { .. } => "create_product",
+            Self::UpdateProduct { .. } => "update_product",
+            Self::CreateLocation { .. } => "create_location",
+            Self::UpdateLocation { .. } => "update_location",
+            Self::CreateReceipt { .. } => "create_receipt",
+            Self::CreateReturn { .. } => "create_return",
+            Self::CancelReceipt { .. } => "cancel_receipt",
+            Self::Receive { .. } => "receive",
+            Self::MoveStock { .. } => "move_stock",
+            Self::CountStock { .. } => "count_stock",
+            Self::CreateOrder { .. } => "create_order",
+            Self::Allocate { .. } => "allocate",
+            Self::AllocateAvailable { .. } => "allocate_available",
+            Self::ReleaseUnpicked { .. } => "release_unpicked",
+            Self::Pick { .. } => "pick",
+            Self::Unpick { .. } => "unpick",
+            Self::ResetAllocation { .. } => "reset_allocation",
+            Self::Pack { .. } => "pack",
+            Self::PackShipment { .. } => "pack_shipment",
+            Self::UnpackShipment { .. } => "unpack_shipment",
+            Self::HandoffShipment { .. } => "handoff_shipment",
+            Self::Ship { .. } => "ship",
+            Self::CancelOrder { .. } => "cancel_order",
+            Self::CancelRemainder { .. } => "cancel_remainder",
+            Self::SetProductExpiryPolicy { .. } => "set_product_expiry_policy",
+            Self::RecordLotExpiry { .. } => "record_lot_expiry",
+            Self::CorrectLotExpiry { .. } => "correct_lot_expiry",
+            Self::QuarantineLot { .. } => "quarantine_lot",
+            Self::ReleaseLotHold { .. } => "release_lot_hold",
+            Self::SetUnitPack { .. } => "set_unit_pack",
+            Self::DispatchTransfer { .. } => "dispatch_transfer",
+            Self::ReceiveTransfer { .. } => "receive_transfer",
+            Self::RecordTransferLoss { .. } => "record_transfer_loss",
+            Self::ReverseTransferLoss { .. } => "reverse_transfer_loss",
+            Self::ReportException { .. } => "report_exception",
+            Self::ResolveException { .. } => "resolve_exception",
+        }
+    }
+    /// Role visibility & coarse command-type check shared by REST and MCP.
+    pub fn type_allowed(command_type: &str, role: &str) -> bool {
         match role {
             "admin" => true,
             "operator" => !matches!(
-                self,
-                Self::SetProductExpiryPolicy { .. }
-                    | Self::SetUnitPack { .. }
-                    | Self::RecordTransferLoss { .. }
-                    | Self::ReverseTransferLoss { .. }
-                    | Self::CorrectLotExpiry { .. }
-                    | Self::ReleaseLotHold { .. }
-                    | Self::CreateWarehouse { .. }
-                    | Self::UpdateWarehouse { .. }
-                    | Self::CreateProduct { .. }
-                    | Self::CreateLocation { .. }
-                    | Self::CountStock { .. }
+                command_type,
+                "set_product_expiry_policy"
+                    | "set_unit_pack"
+                    | "record_transfer_loss"
+                    | "reverse_transfer_loss"
+                    | "correct_lot_expiry"
+                    | "release_lot_hold"
+                    | "create_warehouse"
+                    | "update_warehouse"
+                    | "create_product"
+                    | "update_product"
+                    | "create_location"
+                    | "update_location"
+                    | "count_stock"
             ),
             "oms" => matches!(
+                command_type,
+                "create_order" | "cancel_order" | "cancel_remainder"
+            ),
+            _ => false,
+        }
+    }
+    pub fn allowed(&self, role: &str) -> bool {
+        if role == "oms" {
+            return matches!(
                 self,
                 Self::CreateOrder {
                     source_order_id: Some(_),
                     ..
                 } | Self::CancelOrder { .. }
                     | Self::CancelRemainder { .. }
-            ),
-            _ => false,
+            );
         }
+        Self::type_allowed(self.command_type(), role)
     }
 }
 fn text(s: &str, field: &str) -> Result<()> {
@@ -561,11 +678,19 @@ impl State {
                     code: "RECV-01".into(),
                     zone: "Receiving".into(),
                     kind: "receiving".into(),
+                    pick_sequence: None,
+                    max_weight_grams: None,
+                    max_volume_cm3: None,
+                    inactive: false,
                 },
                 Location {
                     code: "STAGE-01".into(),
                     zone: "Outbound".into(),
                     kind: "staging".into(),
+                    pick_sequence: None,
+                    max_weight_grams: None,
+                    max_volume_cm3: None,
+                    inactive: false,
                 },
             ],
             stocks: vec![],

@@ -322,7 +322,7 @@ pub async fn claim_transport(
 ) -> Result<Claim> {
     let mut tx = store.pool.begin().await?;
     let _version: i64 = sqlx::query_scalar(
-        "SELECT version FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2 FOR UPDATE",
+        "SELECT version FROM wms_warehouses WHERE tenant=$1 AND warehouse_id=$2",
     )
     .bind(&i.tenant)
     .bind(warehouse)

@@ -3,8 +3,13 @@ use super::*;
 
 impl Store {
     pub async fn connect(url: &str) -> Result<Self> {
+        let max_connections = std::env::var("WMS_DB_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| (2..=200).contains(v))
+            .unwrap_or(16);
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(|c, _| {
                 Box::pin(async move {
@@ -184,6 +189,14 @@ impl Store {
             (
                 "040_putaway_work",
                 include_str!("../../migrations/040_putaway_work.sql"),
+            ),
+            (
+                "041_hardening_and_indexes",
+                include_str!("../../migrations/041_hardening_and_indexes.sql"),
+            ),
+            (
+                "042_a_plus_execution_and_scale",
+                include_str!("../../migrations/042_a_plus_execution_and_scale.sql"),
             ),
         ];
         // A database migrated by a newer release has ledger rows this binary

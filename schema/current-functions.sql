@@ -106,6 +106,9 @@
 --   wms_receipts | wms_serial_receipt_proof | immediate | wms_serial_scope_commit
 --   wms_resource_versions | wms_resource_no_truncate | immediate | wms_immutable_history
 --   wms_resource_versions | wms_resource_revision_guard | immediate | wms_revision_guard
+--   wms_return_dispositions | wms_return_disposition_bound | immediate | wms_return_disposition_guard
+--   wms_return_dispositions | wms_return_dispositions_immutable | immediate | wms_immutable_history
+--   wms_return_dispositions | wms_return_dispositions_no_truncate | immediate | wms_immutable_history
 --   wms_return_lines | wms_return_lines_immutable | immediate | wms_immutable_history
 --   wms_return_lines | wms_return_lines_no_truncate | immediate | wms_immutable_history
 --   wms_return_lines | wms_return_owner_revision | immediate | wms_track_resources
@@ -178,7 +181,7 @@
 --   wms_work_tasks | wms_work_tasks_no_truncate | immediate | wms_immutable_history
 --   wms_workspaces | wms_legacy_write_fence | immediate | wms_fence_legacy_writes
 
--- 134 functions
+-- 138 functions
 
 -- ------------------------------------------------------------------
 -- wms_actual_shipped(t text, w text, o text) RETURNS TABLE(line_id text, sku text, lot text, quantity bigint)
@@ -620,11 +623,11 @@ DECLARE line RECORD;
 BEGIN
  IF TG_TABLE_NAME='wms_allocations' THEN
   IF TG_OP='INSERT' THEN
-   IF NEW.quantity>0 THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'allocation'); END IF;
+   IF NEW.quantity-NEW.released>0 THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'allocation'); END IF;
    IF NEW.picked>0 THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'pick'); END IF;
    IF NEW.shipped>0 THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'handoff'); END IF;
   ELSE
-   IF NEW.quantity>OLD.quantity THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'allocation'); END IF;
+   IF (NEW.quantity-NEW.released)>(OLD.quantity-OLD.released) THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'allocation'); END IF;
    IF NEW.picked>OLD.picked THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'pick'); END IF;
    IF NEW.shipped>OLD.shipped THEN PERFORM wms_lot_require(NEW.tenant,NEW.warehouse_id,NEW.sku,NEW.lot,'handoff'); END IF;
   END IF;
@@ -718,9 +721,15 @@ END
 DECLARE command TEXT; field TEXT; decision TEXT;
 BEGIN
  command=e#>>'{command,type}';
- IF command IN('allocate','allocate_available','pick','ship') THEN
-  field=CASE command WHEN 'pick' THEN 'picked' WHEN 'ship' THEN 'shipped' ELSE 'quantity' END;
-  decision=CASE command WHEN 'pick' THEN 'pick' WHEN 'ship' THEN 'handoff' ELSE 'allocation' END;
+ IF command IN('allocate','allocate_available') THEN
+  RETURN QUERY SELECT DISTINCT 'allocation'::text,a->>'sku',a->>'lot'
+   FROM jsonb_array_elements(e#>'{order,allocations}') a
+   LEFT JOIN LATERAL (SELECT old FROM jsonb_array_elements(COALESCE(e#>'{previous_order,allocations}','[]'::jsonb)) old
+    WHERE old->'line_id'=a->'line_id' AND old->'location'=a->'location' AND old->'lot'=a->'lot') p ON true
+   WHERE ((a->>'quantity')::bigint-COALESCE((a->>'released')::bigint,0))>(COALESCE((p.old->>'quantity')::bigint,0)-COALESCE((p.old->>'released')::bigint,0));
+ ELSIF command IN('pick','ship') THEN
+  field=CASE command WHEN 'pick' THEN 'picked' ELSE 'shipped' END;
+  decision=CASE command WHEN 'pick' THEN 'pick' ELSE 'handoff' END;
   RETURN QUERY SELECT DISTINCT decision,a->>'sku',a->>'lot'
    FROM jsonb_array_elements(e#>'{order,allocations}') a
    LEFT JOIN LATERAL (SELECT old FROM jsonb_array_elements(COALESCE(e#>'{previous_order,allocations}','[]'::jsonb)) old
@@ -1115,6 +1124,25 @@ END
  ON CONFLICT(tenant,warehouse_id,sku,lot,location) DO UPDATE SET quantity=wms_stock_reserved.quantity+EXCLUDED.quantity;
 
 -- ------------------------------------------------------------------
+-- wms_return_disposition_guard() RETURNS trigger
+-- LANGUAGE plpgsql VOLATILE
+DECLARE received_qty BIGINT; already_disposed BIGINT;
+BEGIN
+ SELECT received INTO received_qty FROM wms_receipt_lines
+  WHERE tenant=NEW.tenant AND warehouse_id=NEW.warehouse_id AND receipt_id=NEW.receipt_id AND id=NEW.line_id
+  FOR UPDATE;
+ IF NOT FOUND THEN
+  RAISE EXCEPTION 'Return receipt line not found' USING ERRCODE='23514';
+ END IF;
+ SELECT COALESCE(sum(quantity),0) INTO already_disposed FROM wms_return_dispositions
+  WHERE tenant=NEW.tenant AND warehouse_id=NEW.warehouse_id AND receipt_id=NEW.receipt_id AND line_id=NEW.line_id;
+ IF already_disposed + NEW.quantity > received_qty THEN
+  RAISE EXCEPTION 'Return QC disposition quantity exceeds received units' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END 
+
+-- ------------------------------------------------------------------
 -- wms_revision_guard() RETURNS trigger
 -- LANGUAGE plpgsql VOLATILE
 BEGIN
@@ -1201,6 +1229,13 @@ BEGIN
 END 
 
 -- ------------------------------------------------------------------
+-- wms_serial_enqueue_sku_active_scope(t text, w text, k_sku text) RETURNS void
+-- LANGUAGE sql VOLATILE
+ INSERT INTO wms_serial_pending_checks
+  SELECT t,'sku_active_scope',jsonb_build_array(w,k_sku)::text WHERE w IS NOT NULL AND k_sku IS NOT NULL
+ ON CONFLICT DO NOTHING;
+
+-- ------------------------------------------------------------------
 -- wms_serial_enqueue_sku_scope(t text, w text, k_sku text) RETURNS void
 -- LANGUAGE sql VOLATILE
  INSERT INTO wms_serial_pending_checks
@@ -1213,9 +1248,10 @@ END
 DECLARE place JSONB; w TEXT;
 BEGIN
  INSERT INTO wms_serial_pending_checks VALUES(NEW.tenant,'event',NEW.last_event_id) ON CONFLICT DO NOTHING;
+ INSERT INTO wms_serial_pending_checks VALUES(NEW.tenant,'unit_place',jsonb_build_array(NEW.sku,NEW.serial)::text) ON CONFLICT DO NOTHING;
  FOREACH place IN ARRAY CASE WHEN TG_OP='UPDATE' THEN ARRAY[OLD.place,NEW.place] ELSE ARRAY[NEW.place] END LOOP
   FOREACH w IN ARRAY ARRAY[place->>'warehouse_id',place->>'source_warehouse_id',place->>'destination_warehouse_id'] LOOP
-   PERFORM wms_serial_enqueue_sku_scope(NEW.tenant,w,NEW.sku);
+   PERFORM wms_serial_enqueue_sku_active_scope(NEW.tenant,w,NEW.sku);
   END LOOP;
  END LOOP;
  RETURN NULL;
@@ -1715,6 +1751,59 @@ BEGIN
 END 
 
 -- ------------------------------------------------------------------
+-- wms_serial_scope_active_valid_sku(t text, w text, k_sku text) RETURNS boolean
+-- LANGUAGE sql STABLE
+ WITH reference_classes AS MATERIALIZED (
+  SELECT min(tenant) AS tenant,min(sku) AS sku,min(lot) AS lot,place,
+   (place::text) COLLATE "C" AS place_key,count(*)::bigint AS quantity FROM wms_serial_units
+  WHERE tenant=t AND sku=k_sku AND place->>'status'<>'shipped'
+   AND (place->>'warehouse_id'=w OR place->>'source_warehouse_id'=w OR place->>'destination_warehouse_id'=w)
+  GROUP BY tenant COLLATE "C",sku COLLATE "C",lot COLLATE "C",place,(place::text) COLLATE "C"
+ ), reference_places AS MATERIALIZED (
+  SELECT DISTINCT ON(place_key) place_key,place FROM reference_classes
+  WHERE place->>'status' IN('on_hand','missing')
+ ), reference_shapes AS MATERIALIZED (
+  SELECT place_key,wms_serial_place_valid(place) AS shape FROM reference_places
+ ), reference_sources AS MATERIALIZED (
+  SELECT u.tenant,u.sku,u.lot,u.place,u.place_key,
+   CASE WHEN u.place->>'status' IN('on_hand','missing') THEN
+    CASE WHEN NOT shape.shape OR mode.sku IS NULL THEN false ELSE bin.code IS NOT NULL END
+   ELSE wms_serial_place_references_valid(u.tenant,u.sku,u.lot,u.place) END AS ok
+  FROM reference_classes u LEFT JOIN reference_shapes shape ON shape.place_key=u.place_key
+  LEFT JOIN wms_serial_modes mode ON mode.tenant=u.tenant AND mode.sku=u.sku AND mode.controlled
+  LEFT JOIN wms_products product ON product.tenant=u.tenant AND product.sku=u.sku
+   AND product.warehouse_id=u.place->>'warehouse_id' AND product.data->'serial_controlled'='true'::jsonb
+  LEFT JOIN wms_locations bin ON bin.tenant=product.tenant AND bin.warehouse_id=product.warehouse_id
+   AND bin.code=u.place->>'location' AND bin.kind IN('storage','receiving')
+ ), expected_stock AS (
+  SELECT s.sku,s.lot,s.location,s.on_hand AS quantity FROM wms_stock s JOIN wms_serial_modes m ON m.tenant=s.tenant AND m.sku=s.sku AND m.controlled
+  WHERE s.tenant=t AND s.warehouse_id=w AND s.sku=k_sku
+ ), actual_stock AS (
+  SELECT sku,lot,CASE WHEN place->>'status'='staged' THEN 'STAGE-01' ELSE place->>'location' END AS location,sum(quantity)::bigint AS quantity
+  FROM reference_classes WHERE place->>'warehouse_id'=w AND place->>'status' IN('on_hand','staged')
+  GROUP BY sku,lot,CASE WHEN place->>'status'='staged' THEN 'STAGE-01' ELSE place->>'location' END
+ ), expected_staged AS (
+  SELECT a.order_id,a.line_id,a.location,a.sku,a.lot,(a.picked-a.shipped)::bigint AS quantity FROM wms_allocations a
+  JOIN wms_serial_modes m ON m.tenant=a.tenant AND m.sku=a.sku AND m.controlled WHERE a.tenant=t AND a.warehouse_id=w AND a.sku=k_sku
+ ), actual_staged AS (
+  SELECT place->>'order_id' AS order_id,place->>'line_id' AS line_id,place->>'allocation_location' AS location,sku,lot,sum(quantity)::bigint AS quantity
+  FROM reference_classes WHERE place->>'warehouse_id'=w AND place->>'status'='staged'
+  GROUP BY place->>'order_id',place->>'line_id',place->>'allocation_location',sku,lot
+ ), expected_packages AS (
+  SELECT line.package_id,line.line_id,line.location,line.sku,line.lot,line.quantity FROM wms_package_lines line
+  JOIN wms_serial_modes m ON m.tenant=line.tenant AND m.sku=line.sku AND m.controlled WHERE line.tenant=t AND line.warehouse_id=w AND line.sku=k_sku
+  AND NOT EXISTS(SELECT 1 FROM wms_package_closures c WHERE c.tenant=line.tenant AND c.warehouse_id=line.warehouse_id AND c.package_id=line.package_id)
+ ), actual_packages AS (
+  SELECT place->>'package_id' AS package_id,place->>'line_id' AS line_id,place->>'allocation_location' AS location,sku,lot,sum(quantity)::bigint AS quantity
+  FROM reference_classes WHERE place->>'warehouse_id'=w AND place->>'status'='staged' AND place->>'package_id' IS NOT NULL
+  GROUP BY place->>'package_id',place->>'line_id',place->>'allocation_location',sku,lot
+ )
+ SELECT NOT EXISTS(SELECT 1 FROM expected_stock e FULL JOIN actual_stock a USING(sku,lot,location) WHERE COALESCE(e.quantity,0)<>COALESCE(a.quantity,0))
+ AND NOT EXISTS(SELECT 1 FROM expected_staged e FULL JOIN actual_staged a USING(order_id,line_id,location,sku,lot) WHERE COALESCE(e.quantity,0)<>COALESCE(a.quantity,0))
+ AND NOT EXISTS(SELECT 1 FROM expected_packages e FULL JOIN actual_packages a USING(package_id,line_id,location,sku,lot) WHERE COALESCE(e.quantity,0)<>COALESCE(a.quantity,0))
+ AND NOT EXISTS(SELECT 1 FROM reference_sources WHERE NOT ok);
+
+-- ------------------------------------------------------------------
 -- wms_serial_scope_commit() RETURNS trigger
 -- LANGUAGE plpgsql VOLATILE
 DECLARE d JSONB; t TEXT; w TEXT; source_sku TEXT; derived TEXT;
@@ -1724,9 +1813,16 @@ BEGIN
  IF source_sku IS NOT NULL AND NOT EXISTS(SELECT 1 FROM wms_serial_modes WHERE tenant=t AND sku=source_sku AND controlled) THEN RETURN NULL; END IF;
  IF NOT EXISTS(SELECT 1 FROM wms_serial_modes WHERE tenant=t AND controlled) THEN RETURN NULL; END IF;
  IF source_sku IS NOT NULL THEN
-  PERFORM wms_serial_enqueue_sku_scope(t,w,source_sku);
-  IF TG_OP='UPDATE' AND to_jsonb(OLD)->>'sku' IS DISTINCT FROM source_sku THEN
-   PERFORM wms_serial_enqueue_sku_scope(t,COALESCE(to_jsonb(OLD)->>'warehouse_id',w),to_jsonb(OLD)->>'sku');
+  IF TG_TABLE_NAME IN('wms_stock','wms_allocations','wms_package_lines','wms_transfer_lines') THEN
+   PERFORM wms_serial_enqueue_sku_active_scope(t,w,source_sku);
+   IF TG_OP='UPDATE' AND to_jsonb(OLD)->>'sku' IS DISTINCT FROM source_sku THEN
+    PERFORM wms_serial_enqueue_sku_active_scope(t,COALESCE(to_jsonb(OLD)->>'warehouse_id',w),to_jsonb(OLD)->>'sku');
+   END IF;
+  ELSE
+   PERFORM wms_serial_enqueue_sku_scope(t,w,source_sku);
+   IF TG_OP='UPDATE' AND to_jsonb(OLD)->>'sku' IS DISTINCT FROM source_sku THEN
+    PERFORM wms_serial_enqueue_sku_scope(t,COALESCE(to_jsonb(OLD)->>'warehouse_id',w),to_jsonb(OLD)->>'sku');
+   END IF;
   END IF;
  ELSIF TG_TABLE_NAME='wms_package_closures' THEN
   FOR derived IN SELECT DISTINCT line.sku FROM wms_package_lines line
@@ -1741,12 +1837,11 @@ BEGIN
  ELSIF TG_TABLE_NAME='wms_transfer_loss_records' THEN
   SELECT line.sku INTO derived FROM wms_transfer_lines line
    WHERE line.tenant=t AND line.transfer_id=d->>'transfer_id' AND line.id=d->>'line_id';
-  IF FOUND THEN PERFORM wms_serial_enqueue_sku_scope(t,w,derived);
+  IF FOUND THEN PERFORM wms_serial_enqueue_sku_active_scope(t,w,derived);
   ELSE INSERT INTO wms_serial_pending_checks VALUES(t,'scope',w) ON CONFLICT DO NOTHING; END IF;
  ELSIF TG_TABLE_NAME<>'wms_events' THEN
   INSERT INTO wms_serial_pending_checks VALUES(t,'scope',w) ON CONFLICT DO NOTHING;
  END IF;
- -- Mode-source selection is unchanged from migration 032.
  INSERT INTO wms_serial_pending_checks VALUES(t,CASE WHEN source_sku IS NULL THEN 'modes' ELSE 'mode' END,
   CASE WHEN source_sku IS NULL THEN w ELSE jsonb_build_array(w,source_sku)::text END) ON CONFLICT DO NOTHING;
  IF TG_TABLE_NAME='wms_events' THEN
@@ -2241,12 +2336,19 @@ BEGIN
 END 
 
 -- ------------------------------------------------------------------
+-- wms_serial_unit_place_valid(t text, k_sku text, k_serial text) RETURNS boolean
+-- LANGUAGE sql STABLE
+ SELECT EXISTS(
+  SELECT 1 FROM wms_serial_units u
+  WHERE u.tenant=t AND u.sku=k_sku AND u.serial=k_serial
+   AND wms_serial_place_references_valid(u.tenant,u.sku,u.lot,u.place)
+ );
+
+-- ------------------------------------------------------------------
 -- wms_serial_validate_pending() RETURNS trigger
 -- LANGUAGE plpgsql VOLATILE
 DECLARE source_warehouse TEXT; valid BOOLEAN;
 BEGIN
- -- Removal never means acceptance. Any failed check aborts this transaction,
- -- restoring its dirty keys along with the original physical/source mutations.
  DELETE FROM wms_serial_pending_checks WHERE tenant=NEW.tenant AND kind=NEW.kind AND key=NEW.key;
  IF NEW.kind IN('mode','modes') THEN
   IF wms_serial_modes_original_for_scope(NEW.tenant,CASE WHEN NEW.kind='mode' THEN (NEW.key::jsonb)->>1 END) IS DISTINCT FROM true THEN
@@ -2261,6 +2363,15 @@ BEGIN
   IF wms_serial_scope_current_valid_sku(NEW.tenant,(NEW.key::jsonb)->>0,(NEW.key::jsonb)->>1) IS DISTINCT FROM true
    OR wms_serial_scope_transit_valid_sku(NEW.tenant,(NEW.key::jsonb)->>0,(NEW.key::jsonb)->>1) IS DISTINCT FROM true THEN
    RAISE EXCEPTION 'Serialized stock, staging, package, transit or original loss ownership disagrees' USING ERRCODE='23514';
+  END IF;
+ ELSIF NEW.kind='sku_active_scope' THEN
+  IF wms_serial_scope_active_valid_sku(NEW.tenant,(NEW.key::jsonb)->>0,(NEW.key::jsonb)->>1) IS DISTINCT FROM true
+   OR wms_serial_scope_transit_valid_sku(NEW.tenant,(NEW.key::jsonb)->>0,(NEW.key::jsonb)->>1) IS DISTINCT FROM true THEN
+   RAISE EXCEPTION 'Serialized stock, staging, package, transit or original loss ownership disagrees' USING ERRCODE='23514';
+  END IF;
+ ELSIF NEW.kind='unit_place' THEN
+  IF wms_serial_unit_place_valid(NEW.tenant,(NEW.key::jsonb)->>0,(NEW.key::jsonb)->>1) IS DISTINCT FROM true THEN
+   RAISE EXCEPTION 'Serialized unit place references disagree with original warehouse source' USING ERRCODE='23514';
   END IF;
  ELSE
   SELECT warehouse_id INTO source_warehouse FROM wms_events WHERE tenant=NEW.tenant AND id=NEW.key;

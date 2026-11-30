@@ -86,7 +86,85 @@ impl State {
                     name: name.clone(),
                     category: category.clone(),
                     reorder_point: *reorder_point,
+                    weight_grams: None,
+                    length_mm: None,
+                    width_mm: None,
+                    height_mm: None,
+                    min_shelf_life_days: None,
+                    inactive: false,
                 });
+                Ok(sku.clone())
+            }
+            Command::UpdateProduct {
+                sku,
+                name,
+                category,
+                reorder_point,
+                weight_grams,
+                length_mm,
+                width_mm,
+                height_mm,
+                min_shelf_life_days,
+                inactive,
+            } => {
+                for (s, f) in [(name, "Product name"), (category, "Category")] {
+                    text(s, f)?;
+                }
+                if !(0..=1_000_000).contains(reorder_point) {
+                    return Err("Reorder point must be 0–1,000,000".into());
+                }
+                if weight_grams.is_some_and(|w| !(1..=100_000_000).contains(&w)) {
+                    return Err("Weight must be 1–100,000,000 grams".into());
+                }
+                for dim in [length_mm, width_mm, height_mm] {
+                    if dim.is_some_and(|d| !(1..=100_000).contains(&d)) {
+                        return Err("Dimensions must be 1–100,000 mm".into());
+                    }
+                }
+                if min_shelf_life_days.is_some_and(|d| !(1..=3_650).contains(&d)) {
+                    return Err("Minimum shelf life must be 1–3,650 days".into());
+                }
+                if *inactive {
+                    if self
+                        .stocks
+                        .iter()
+                        .any(|s| s.sku == *sku && (s.on_hand > 0 || s.reserved > 0))
+                    {
+                        return Err(
+                            "Cannot deactivate a product with on-hand or reserved stock".into()
+                        );
+                    }
+                    if self.orders.iter().any(|o| {
+                        !["shipped", "cancelled", "closed_partial"].contains(&o.status.as_str())
+                            && o.lines.iter().any(|l| l.sku == *sku)
+                    }) {
+                        return Err(
+                            "Cannot deactivate a product referenced by an open order".into()
+                        );
+                    }
+                    if self.receipts.iter().any(|r| {
+                        !["received", "cancelled"].contains(&r.status.as_str())
+                            && r.lines.iter().any(|l| l.sku == *sku)
+                    }) {
+                        return Err(
+                            "Cannot deactivate a product referenced by an open receipt".into()
+                        );
+                    }
+                }
+                let product = self
+                    .products
+                    .iter_mut()
+                    .find(|p| p.sku == *sku)
+                    .ok_or_else(|| format!("Unknown SKU: {sku}"))?;
+                product.name = name.clone();
+                product.category = category.clone();
+                product.reorder_point = *reorder_point;
+                product.weight_grams = *weight_grams;
+                product.length_mm = *length_mm;
+                product.width_mm = *width_mm;
+                product.height_mm = *height_mm;
+                product.min_shelf_life_days = *min_shelf_life_days;
+                product.inactive = *inactive;
                 Ok(sku.clone())
             }
             Command::CreateLocation { code, zone, kind } => {
@@ -105,7 +183,55 @@ impl State {
                     code: code.clone(),
                     zone: zone.clone(),
                     kind: kind.clone(),
+                    pick_sequence: None,
+                    max_weight_grams: None,
+                    max_volume_cm3: None,
+                    inactive: false,
                 });
+                Ok(code.clone())
+            }
+            Command::UpdateLocation {
+                code,
+                zone,
+                pick_sequence,
+                max_weight_grams,
+                max_volume_cm3,
+                inactive,
+            } => {
+                text(zone, "Zone")?;
+                if pick_sequence.is_some_and(|p| !(0..=1_000_000).contains(&p)) {
+                    return Err("Pick sequence must be 0–1,000,000".into());
+                }
+                if max_weight_grams.is_some_and(|w| !(1..=1_000_000_000).contains(&w)) {
+                    return Err("Max weight must be 1–1,000,000,000 grams".into());
+                }
+                if max_volume_cm3.is_some_and(|v| !(1..=1_000_000_000).contains(&v)) {
+                    return Err("Max volume must be 1–1,000,000,000 cm³".into());
+                }
+                if *inactive {
+                    if code == "STAGE-01" {
+                        return Err("Outbound staging location cannot be deactivated".into());
+                    }
+                    if self
+                        .stocks
+                        .iter()
+                        .any(|s| s.location == *code && (s.on_hand > 0 || s.reserved > 0))
+                    {
+                        return Err(
+                            "Cannot deactivate a location with on-hand or reserved stock".into(),
+                        );
+                    }
+                }
+                let loc = self
+                    .locations
+                    .iter_mut()
+                    .find(|l| l.code == *code)
+                    .ok_or_else(|| format!("Unknown location: {code}"))?;
+                loc.zone = zone.clone();
+                loc.pick_sequence = *pick_sequence;
+                loc.max_weight_grams = *max_weight_grams;
+                loc.max_volume_cm3 = *max_volume_cm3;
+                loc.inactive = *inactive;
                 Ok(code.clone())
             }
             Command::CreateReceipt {
@@ -125,6 +251,9 @@ impl State {
                 for l in lines {
                     text(&l.id, "Line ID")?;
                     self.product(&l.sku)?;
+                    if self.products.iter().any(|p| p.sku == l.sku && p.inactive) {
+                        return Err(format!("Product {} is inactive", l.sku));
+                    }
                     text(&l.lot, "Lot")?;
                     quantity(l.quantity)?;
                     if !seen.insert(&l.id) {
@@ -194,10 +323,14 @@ impl State {
                 location,
             } => {
                 quantity(*q)?;
-                if self.location(location)?.kind != "receiving" {
+                let recv_bin = self.location(location)?;
+                if recv_bin.kind != "receiving" {
                     return Err(
                         "Receive goods into a receiving location, then put them away".into(),
                     );
+                }
+                if recv_bin.inactive {
+                    return Err(format!("Receiving location {location} is inactive"));
                 }
                 let receipt = self
                     .receipts
@@ -258,11 +391,15 @@ impl State {
                 if from == to {
                     return Err("Source and destination must differ".into());
                 }
-                if self.location(from)?.kind == "staging" || self.location(to)?.kind != "storage" {
+                let dest_bin = self.location(to)?;
+                if self.location(from)?.kind == "staging" || dest_bin.kind != "storage" {
                     return Err(
                         "Putaway/moves must end in storage and cannot move staged order stock"
                             .into(),
                     );
+                }
+                if dest_bin.inactive {
+                    return Err(format!("Destination location {to} is inactive"));
                 }
                 let source = self.bucket(sku, lot, from);
                 if source.on_hand - source.reserved < *q {
@@ -357,6 +494,9 @@ impl State {
                 for l in lines {
                     text(&l.id, "Line ID")?;
                     self.product(&l.sku)?;
+                    if self.products.iter().any(|p| p.sku == l.sku && p.inactive) {
+                        return Err(format!("Product {} is inactive", l.sku));
+                    }
                     quantity(l.quantity)?;
                     if !seen.insert(&l.id) {
                         return Err("Order line IDs must be unique".into());
@@ -414,7 +554,7 @@ impl State {
                             s.sku == l.sku
                                 && storage.contains(s.location.as_str())
                                 && s.on_hand > s.reserved
-                                && crate::lot_control::eligible(self, &s.sku, &s.lot)
+                                && crate::lot_control::eligible_for_allocation(self, &s.sku, &s.lot)
                         })
                         .map(|(j, s)| (j, s.location.clone(), s.lot.clone()))
                         .collect();

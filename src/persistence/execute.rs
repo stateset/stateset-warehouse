@@ -175,11 +175,9 @@ impl Store {
         let load_command = package_order.as_ref().map(|order_id| Command::Pack {
             order_id: order_id.clone(),
         });
-        let selective = if r.resource_versions.is_some() {
-            crate::command_state::load(&mut tx, &i.tenant, w, &r.command).await?
-        } else {
-            None
-        };
+        let selective =
+            crate::command_state::load(&mut tx, &i.tenant, w, &r.command, package_order.as_deref())
+                .await?;
         let is_new = created.is_some();
         let mut state = match (created, selective) {
             (Some(state), _) => state,
