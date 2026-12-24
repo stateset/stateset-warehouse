@@ -37,6 +37,19 @@ class FulfillmentPilotTests(unittest.TestCase):
         self.assertIsNone(report["exceptions"]["median_seconds"])
         self.assertIsNone(report["exceptions"]["oldest_open_seconds"])
 
+    def test_package_feed_outage_keeps_due_lines_in_coverage(self):
+        data = snapshot(line(1, packages=None, advice_945=None), line(2, packages=None),
+                        line(3, ack_997=None, match=automatic(300)))
+        report = pilot.replay(data)
+        self.assertEqual(report["coverage"], {"count": 1, "total": 3})
+        self.assertEqual(report["automatic_within_15_minutes"], {"count": 1, "total": 1})
+        self.assertEqual(report["missing"]["unknown_package_set_lines"], 2)
+        self.assertEqual(report["missing"]["carrier_packages"], 0)
+        self.assertEqual(report["missing"]["advice_lines"], 1)
+        data["lines"][1]["match"] = automatic(300)
+        with self.assertRaises(ValueError):
+            pilot.replay(data)
+
     def test_partial_carrier_evidence_stays_open_until_late_scan(self):
         partial = line(case=case(), deadline=2000)
         partial["packages"][1]["carrier_scan"] = None

@@ -54,6 +54,11 @@ def last_required_input(line, end, missing):
         observed(advice, start, end)
 
     packages = line["packages"]
+    if packages is None:
+        # The expected set can be unavailable during a feed outage. Keep
+        # the line eligible without inventing a count of missing scans.
+        missing["unknown_package_set_lines"] += 1
+        return None
     require(isinstance(packages, list) and packages)
     seen = set()
     scans = []
@@ -94,7 +99,7 @@ def replay(export):
 
     seen = set()
     excluded = dict.fromkeys(EXCLUSIONS, 0)
-    missing = dict.fromkeys(("advice_lines", "carrier_lines", "carrier_packages"), 0)
+    missing = dict.fromkeys(("advice_lines", "carrier_lines", "carrier_packages", "unknown_package_set_lines"), 0)
     cases = []
     eligible = due = covered = complete = automatic = accountable = 0
     for line in export["lines"]:

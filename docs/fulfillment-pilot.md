@@ -48,6 +48,12 @@ The example covers an acknowledged document and warehouse advice for a line spli
 - Keep one case per line from its first discrepancy through closure. Set `case` to null if none arose. Reasons are `missing_advice`, `missing_scan`, `quantity_conflict` or `other`. Record assignment as a boolean. A validated match closes a case. Retain actual ownership, source revisions and review history separately.
 - Supply reviewed nonnegative incident counts, including failed attempts and retries. A missing review must hold evaluation. Do not assume zero.
 
+## Projecting signed package evidence
+
+A trusted exporter must group the current verified package manifests by tenant, store, order and line **before** replacing references with synthetic keys. Check the expected package set against an independent packing record. Never infer it from the number of carrier scans or successful receipts. If the set is unavailable, pass `packages: null`. The line stays eligible and cannot match. The report counts these lines separately in `unknown_package_set_lines` without inventing missing package counts. An empty package list is invalid.
+
+For each package, check issuer authority, source records, freshness, quantities and revision history outside this tool. Project the receipt time from the applicable observation's `collected_at` in seconds since the period start. Set `advice_945` to the latest required advice receipt covering the entire line, or null while any required advice is absent. Use `carrier.acceptance` only for its corresponding package. Do not copy the restricted manifest into the replay. The optional 997 never counts toward package completeness.
+
 ## Comparing periods
 
 Coverage counts lines with advice and every scan at replay time among lines whose deadline has arrived. Missing source counters include all eligible lines. They may overlap. Automatic matching counts correct, unattended matches within 900 seconds of the last required input among **all** complete lines, including late, conflicting and unresolved lines. Accountability counts a validated match or owned open case once per eligible line.
