@@ -35,6 +35,7 @@ Pick the row that matches what you are doing.
 |---|---|
 | [Deploying to production](production.md) | Step-by-step checklist: container, configuration, health, monitoring, backups, go-live, upgrades. |
 | [Operations and restore](operations.md) | Facilities, deployment, backup and restore into a fresh database. |
+| [Fulfillment pilot replay](fulfillment-pilot.md) | Compute aggregate line, coverage and exception counts offline. |
 | [Observability](observability.md) | Operations snapshots, Prometheus metrics and alert policies. |
 | [Resilience](resilience.md) | Sustained HTTP traffic with forced API/PostgreSQL crashes and recovery. |
 | [Deployed OMS/Freight acceptance](native-acceptance.md) | Preflight and staging checks before connecting live services. |
